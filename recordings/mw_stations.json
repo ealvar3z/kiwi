@@ -1,0 +1,181 @@
+{
+  "540": [
+    {
+      "call": "KFLW",
+      "city": "Klamath Falls",
+      "state": "OR",
+      "lat": 42.225,
+      "lon": -121.782,
+      "power_day": 1.0,
+      "power_night": 1.0
+    }
+  ],
+  "560": [
+    {
+      "call": "KSFO",
+      "city": "San Francisco",
+      "state": "CA",
+      "lat": 37.7749,
+      "lon": -122.4194,
+      "power_day": 5.0,
+      "power_night": 5.0
+    },
+    {
+      "call": "WQAM",
+      "city": "Miami",
+      "state": "FL",
+      "lat": 25.7617,
+      "lon": -80.1918,
+      "power_day": 5.0,
+      "power_night": 5.0
+    }
+  ],
+  "640": [
+    {
+      "call": "KFI",
+      "city": "Los Angeles",
+      "state": "CA",
+      "lat": 34.0522,
+      "lon": -118.2437,
+      "power_day": 50.0,
+      "power_night": 50.0
+    }
+  ],
+  "680": [
+    {
+      "call": "KNBR",
+      "city": "San Francisco",
+      "state": "CA",
+      "lat": 37.7749,
+      "lon": -122.4194,
+      "power_day": 50.0,
+      "power_night": 50.0
+    }
+  ],
+  "710": [
+    {
+      "call": "KIRO",
+      "city": "Seattle",
+      "state": "WA",
+      "lat": 47.6062,
+      "lon": -122.3321,
+      "power_day": 50.0,
+      "power_night": 50.0
+    }
+  ],
+  "740": [
+    {
+      "call": "KCBS",
+      "city": "San Francisco",
+      "state": "CA",
+      "lat": 37.7749,
+      "lon": -122.4194,
+      "power_day": 50.0,
+      "power_night": 50.0
+    }
+  ],
+  "750": [
+    {
+      "call": "KXL",
+      "city": "Portland",
+      "state": "OR",
+      "lat": 45.5152,
+      "lon": -122.6784,
+      "power_day": 50.0,
+      "power_night": 50.0
+    },
+    {
+      "call": "WSB",
+      "city": "Atlanta",
+      "state": "GA",
+      "lat": 33.749,
+      "lon": -84.388,
+      "power_day": 50.0,
+      "power_night": 50.0
+    }
+  ],
+  "770": [
+    {
+      "call": "KKOB",
+      "city": "Albuquerque",
+      "state": "NM",
+      "lat": 35.0844,
+      "lon": -106.6504,
+      "power_day": 50.0,
+      "power_night": 50.0
+    },
+    {
+      "call": "WABC",
+      "city": "New York",
+      "state": "NY",
+      "lat": 40.7128,
+      "lon": -74.006,
+      "power_day": 50.0,
+      "power_night": 50.0
+    }
+  ],
+  "810": [
+    {
+      "call": "KGO",
+      "city": "San Francisco",
+      "state": "CA",
+      "lat": 37.7749,
+      "lon": -122.4194,
+      "power_day": 50.0,
+      "power_night": 50.0
+    },
+    {
+      "call": "WGY",
+      "city": "Albany",
+      "state": "NY",
+      "lat": 42.6526,
+      "lon": -73.7562,
+      "power_day": 50.0,
+      "power_night": 50.0
+    }
+  ],
+  "880": [
+    {
+      "call": "KIXI",
+      "city": "Seattle",
+      "state": "WA",
+      "lat": 47.6062,
+      "lon": -122.3321,
+      "power_day": 50.0,
+      "power_night": 10.0
+    }
+  ],
+  "910": [
+    {
+      "call": "KKSN",
+      "city": "Portland",
+      "state": "OR",
+      "lat": 45.5152,
+      "lon": -122.6784,
+      "power_day": 5.0,
+      "power_night": 5.0
+    }
+  ],
+  "1010": [
+    {
+      "call": "KXPS",
+      "city": "Thousand Palms",
+      "state": "CA",
+      "lat": 33.8203,
+      "lon": -116.3886,
+      "power_day": 50.0,
+      "power_night": 10.0
+    }
+  ],
+  "1070": [
+    {
+      "call": "KNX",
+      "city": "Los Angeles",
+      "state": "CA",
+      "lat": 34.0522,
+      "lon": -118.2437,
+      "power_day": 50.0,
+      "power_night": 50.0
+    }
+  ]
+}
