@@ -1,0 +1,516 @@
+From 3a3e1b30209795fe66effb5052a656b0f4c3a0c5 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 28 Nov 2026 16:09:39 -0500
+Subject: [PATCH 2/2] Add nearby public KiwiSDR receiver picker
+
+---
+ HOW_TO_USE.md |  18 ++++-
+ README.md     |   3 +-
+ kiwi          | 142 +++++++++++++++++++++++++++++++++++-----
+ test_kiwi.py  | 177 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 321 insertions(+), 19 deletions(-)
+
+diff --git a/HOW_TO_USE.md b/HOW_TO_USE.md
+index 533aa71..735e124 100644
+--- a/HOW_TO_USE.md
++++ b/HOW_TO_USE.md
+@@ -83,6 +83,19 @@ uv run ./kiwi ui --receiver k4jk-1.proxy.kiwisdr.com:8073 --freq 9955 --mode am
+ The tuning keys keep the current mode. Each retune briefly restarts playback.
+ Run `uv run ./kiwi` to use the original command prompt.
+ 
++## Find nearby public receivers
++
++Enter `nearby` at the interactive prompt or press `n` in the fullscreen radio.
++The picker lists up to 25 public KiwiSDRs from the AetherSDR directory, closest
++first, with distances in kilometers. Press Enter to switch receivers and keep
++your current frequency and mode. Press Escape to close the picker and keep
++listening. The radio checks the chosen receiver's live status before switching.
++Your saved receiver list stays as it was.
++
++Each search exposes your public IP to IPinfo to estimate your location.
++Distances may reflect the location of your VPN or ISP exit point.
++[IPinfo legacy API reference](https://support.ipinfo.io/hc/en-us/articles/34121895556242-Legacy-Free-API-vs-IPinfo-Lite)
++
+ ## Edit your lists and check failures
+ 
+ In `$config_dir/receivers.tsv`, each row contains a name, host, and port. In
+@@ -97,8 +110,9 @@ uv run python -m unittest -v test_kiwi
+ 
+ The automated tests use local stubs and run without a public receiver. If a
+ live command reports `ext_api=0`, the receiver has disabled external clients.
+-Choose an API-enabled receiver and try again. If `/status` is unavailable,
+-`kiwi` reports the issue and attempts playback once. If the null device works
++Choose an API-enabled receiver and try again. If `/status` is unavailable, nearby selection keeps the current receiver and
++playback. Direct playback and saved receiver selection report the issue and
++attempt playback once. If the null device works
+ and the default device fails, run `aplay -L` to list ALSA devices and set
+ `KIWI_ALSA_DEVICE` to the name of the output you want. To use a different
+ recorder, set `KIWI_RECORDER=/path/to/kiwirecorder.py`.
+diff --git a/README.md b/README.md
+index ce09bdb..971b854 100644
+--- a/README.md
++++ b/README.md
+@@ -2,7 +2,8 @@
+ 
+ `kiwi` is a Linux command-line radio for KiwiSDR receivers. It supports AM,
+ USB, and LSB, with `fzf` pickers for receivers and stations and a foreground
+-command for scripts. The controller uses the Python standard library and
++command for scripts. Use `nearby` at the prompt or `n` in the fullscreen
++radio to find public receivers near your approximate IP location. The controller uses the Python standard library and
+ pipes WAV audio from the bundled KiwiSDR recorder into ALSA’s `aplay`.
+ 
+ See [HOW_TO_USE.md](HOW_TO_USE.md) for installation, playback examples, and
+diff --git a/kiwi b/kiwi
+index 17da6a4..2ee3a46 100755
+--- a/kiwi
++++ b/kiwi
+@@ -6,6 +6,7 @@ from collections import deque
+ import curses
+ import http.client
+ import ipaddress
++import json
+ import math
+ import os
+ from pathlib import Path
+@@ -15,13 +16,17 @@ import sys
+ import tempfile
+ import threading
+ import time
++import unicodedata
+ from dataclasses import dataclass
+ from urllib.parse import urlsplit
++from urllib.request import Request, urlopen
+ 
+ 
+ ROOT = Path(__file__).resolve().parent
+ MODES = ("am", "usb", "lsb")
+ DEFAULT_PORT = 8073
++IPINFO_URL = "https://ipinfo.io/json"
++DIRECTORY_URL = "https://cdn.aethersdr.com/kiwi.json"
+ 
+ 
+ def report(message):
+@@ -109,13 +114,113 @@ def rows(kind):
+             yield line.rstrip("\n"), selection
+ 
+ 
++def fetch_json(url, limit, service):
++    try:
++        request = Request(url, headers={"User-Agent": "kiwi-tui"})
++        with urlopen(request, timeout=5) as response:
++            payload = response.read(limit + 1)
++        if len(payload) > limit:
++            raise ValueError("response too large")
++        return json.loads(payload)
++    except (OSError, http.client.HTTPException, ValueError, RecursionError) as error:
++        raise ValueError(f"{service} lookup failed: {error}") from None
++
++
++def coordinates(latitude, longitude):
++    if (
++        type(latitude) not in (int, float)
++        or type(longitude) not in (int, float)
++        or not -90 <= latitude <= 90
++        or not -180 <= longitude <= 180
++    ):
++        raise ValueError("invalid coordinates")
++    return math.radians(latitude), math.radians(longitude)
++
++
++def distance_km(origin, target):
++    lat, lon = origin
++    target_lat, target_lon = target
++    haversine = (
++        math.sin((target_lat - lat) / 2) ** 2
++        + math.cos(lat) * math.cos(target_lat) * math.sin((target_lon - lon) / 2) ** 2
++    )
++    return 6371 * 2 * math.asin(math.sqrt(min(1, haversine)))
++
++
++def directory_receiver(entry):
++    url = entry.get("url")
++    if not isinstance(url, str) or any(char.isspace() or ord(char) < 32 for char in url):
++        raise ValueError("invalid receiver URL")
++    parsed = urlsplit(url)
++    if (
++        parsed.scheme != "http"
++        or parsed.path not in ("", "/")
++        or "?" in url or "#" in url
++    ):
++        raise ValueError("unsupported receiver URL")
++    selected = endpoint(parsed.netloc)
++    port = 80 if parsed.port is None else selected.port
++    name = entry.get("name")
++    if isinstance(name, str):
++        name = "".join(
++            " " if unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} else char
++            for char in name
++        ).strip()
++    else:
++        name = ""
++    return Receiver(name or selected.host, selected.host, port)
++
++
++def nearby_rows():
++    location = fetch_json(IPINFO_URL, 64 * 1024, "IPinfo")
++    loc = location.get("loc") if isinstance(location, dict) else None
++    try:
++        if not isinstance(loc, str):
++            raise ValueError
++        origin = coordinates(*map(float, loc.split(",", 2)))
++    except (TypeError, ValueError):
++        raise ValueError("IPinfo did not provide valid coordinates") from None
++
++    directory = fetch_json(DIRECTORY_URL, 4 * 1024 * 1024, "KiwiSDR directory")
++    if (
++        not isinstance(directory, dict)
++        or type(directory.get("schema")) is not int
++        or directory["schema"] != 1
++        or not isinstance(directory.get("receivers"), list)
++    ):
++        raise ValueError("unsupported KiwiSDR directory schema")
++
++    ranked = []
++    for entry in directory["receivers"]:
++        if not isinstance(entry, dict) or entry.get("offline") or entry.get("status") == "offline":
++            continue
++        ext_api = entry.get("ext_api")
++        gps = entry.get("gps")
++        if type(ext_api) is not int or ext_api <= 0 or not isinstance(gps, list) or len(gps) != 2:
++            continue
++        try:
++            target = coordinates(*gps)
++            selected = directory_receiver(entry)
++        except ValueError:
++            continue
++        ranked.append((distance_km(origin, target), selected))
++    ranked.sort(key=lambda item: item[0])
++    for distance, selected in ranked[:25]:
++        yield f"{distance:.0f} km\t{selected.name}\t{selected.address}", selected
++
++
+ def pick(kind):
+-    choices = dict(rows(kind))
++    choices = dict(nearby_rows() if kind == "nearby" else rows(kind))
+     if not choices:
++        if kind == "nearby":
++            raise ValueError("no eligible public KiwiSDR receivers in the directory")
+         raise ValueError(f"no {kind} configured")
++    command = ["fzf", "--no-multi"]
++    if kind == "nearby":
++        command.append("--no-sort")
+     try:
+         result = subprocess.run(
+-            ["fzf", "--no-multi"],
++            command,
+             input="\n".join(choices) + "\n", stdout=subprocess.PIPE, text=True,
+             env={key: value for key, value in os.environ.items()
+                  if key not in {"FZF_DEFAULT_OPTS", "FZF_DEFAULT_OPTS_FILE"}},
+@@ -132,7 +237,7 @@ def pick(kind):
+     return selected
+ 
+ 
+-def check_status(selected, notify=report):
++def check_status(selected, notify=report, *, required=False):
+     connection = http.client.HTTPConnection(selected.host, selected.port, timeout=2)
+     try:
+         connection.request("GET", "/status")
+@@ -149,7 +254,10 @@ def check_status(selected, notify=report):
+         if not flags:
+             raise ValueError("status did not report ext_api")
+     except (OSError, http.client.HTTPException, ValueError) as error:
+-        notify(f"{selected.address} status unavailable ({error}); trying once")
++        message = f"{selected.address} status unavailable ({error})"
++        if required:
++            raise ValueError(message) from None
++        notify(f"{message}; trying once")
+         return
+     finally:
+         connection.close()
+@@ -264,13 +372,13 @@ class RadioSession:
+             return "untuned"
+         return f"{self.frequency:g} kHz {self.mode.upper()}"
+ 
+-    def tune(self, selected, frequency, mode):
++    def tune(self, selected, frequency, mode, *, require_status=False):
+         if selected is not None:
+             if frequency is None:
+-                check_status(selected, self.notify)
++                check_status(selected, self.notify, required=require_status)
+             else:
+                 pipeline = commands(selected, frequency, mode)
+-                check_status(selected, self.notify)
++                check_status(selected, self.notify, required=require_status)
+                 self.stop()
+                 if self.stderr is not None:
+                     self.stderr.seek(0)
+@@ -292,7 +400,7 @@ def manual_tuning(args, mode):
+ 
+ def interactive():
+     radio = RadioSession()
+-    print("Commands: receiver, station, tune <kHz> [mode], stop, quit")
++    print("Commands: receiver, nearby, station, tune <kHz> [mode], stop, quit")
+     try:
+         while True:
+             label = radio.selected.name if radio.selected else "no receiver"
+@@ -305,10 +413,11 @@ def interactive():
+                     break
+                 if action == "stop" and not args:
+                     radio.stop()
+-                elif action == "receiver" and not args:
+-                    selected = pick("receivers")
++                elif action in ("receiver", "nearby") and not args:
++                    kind = "receivers" if action == "receiver" else "nearby"
++                    selected = pick(kind)
+                     if selected is not None:
+-                        radio.tune(selected, radio.frequency, radio.mode)
++                        radio.tune(selected, radio.frequency, radio.mode, require_status=kind == "nearby")
+                 elif action == "station" and not args:
+                     station = pick("stations")
+                     if station is not None:
+@@ -316,7 +425,7 @@ def interactive():
+                 elif action == "tune":
+                     radio.tune(radio.selected, *manual_tuning(args, radio.mode))
+                 else:
+-                    raise ValueError("use receiver, station, tune <kHz> [mode], stop, or quit")
++                    raise ValueError("use receiver, nearby, station, tune <kHz> [mode], stop, or quit")
+             except (OSError, ValueError) as error:
+                 report(error)
+     except EOFError:
+@@ -392,7 +501,7 @@ def radio_screen(screen, radio, start_receiver, start_tuning, messages):
+             screen_line(screen, 0, label)
+             screen_line(screen, 1, f"{radio.dial}  {'Playing' if playing else 'Stopped'}")
+             screen_line(screen, 3, "h/l ±1 kHz   j/k ±5 kHz   t Enter frequency")
+-            screen_line(screen, 4, "r Receiver   s Station   x Stop   q Quit")
++            screen_line(screen, 4, "r Receiver   n Nearby   s Station   x Stop   q Quit")
+             screen_line(screen, 6, message)
+             screen.refresh()
+             visible_state = state
+@@ -411,11 +520,12 @@ def radio_screen(screen, radio, start_receiver, start_tuning, messages):
+                 visible_state = None
+                 if target is not None:
+                     radio.tune(radio.selected, *target)
+-            elif key == ord("r"):
+-                selected = screen_picker(screen, "receivers")
++            elif key in (ord("r"), ord("n")):
++                kind = "nearby" if key == ord("n") else "receivers"
++                selected = screen_picker(screen, kind)
+                 visible_state = None
+                 if selected is not None:
+-                    radio.tune(selected, radio.frequency, radio.mode)
++                    radio.tune(selected, radio.frequency, radio.mode, require_status=kind == "nearby")
+             elif key == ord("s"):
+                 target = screen_picker(screen, "stations")
+                 visible_state = None
+diff --git a/test_kiwi.py b/test_kiwi.py
+index c399f9d..f23c0de 100644
+--- a/test_kiwi.py
++++ b/test_kiwi.py
+@@ -1,6 +1,9 @@
+ """End-to-end tests for the kiwi controller using local fixtures."""
+ 
++from collections import deque
+ import http.server
++import io
++import json
+ import os
+ from pathlib import Path
+ import pty
+@@ -12,6 +15,7 @@ import tempfile
+ import threading
+ import time
+ import unittest
++from unittest.mock import MagicMock, call, patch
+ 
+ 
+ KIWI = Path(__file__).with_name("kiwi")
+@@ -74,6 +78,98 @@ class EndpointTest(unittest.TestCase):
+                 self.parse(value)
+ 
+ 
++def directory_entry(name="Nearby", url="http://near.example:8073", gps=None, **fields):
++    return dict(name=name, url=url, gps=[0, 0] if gps is None else gps,
++                **{"ext_api": 2, "offline": False, **fields})
++
++
++def fixture_open(entries, location=None, schema=1):
++    payloads = {
++        "https://ipinfo.io/json": {"loc": "0,179"} if location is None else location,
++        "https://cdn.aethersdr.com/kiwi.json": {"schema": schema, "receivers": entries},
++    }
++    return lambda request, timeout: io.BytesIO(json.dumps(payloads[request.full_url]).encode())
++
++
++class NearbyTest(unittest.TestCase):
++    def setUp(self):
++        # run_path returns a copy of the namespace used by the functions.
++        self.kiwi = runpy.run_path(str(KIWI))["pick"].__globals__
++
++    def test_ranks_across_antimeridian_and_filters_invalid_entries(self):
++        entries = [
++            directory_entry("Far", gps=[0, 170]),
++            directory_entry("Near\t\x1b\nreceiver", "http://[::1]/", [0, -180]),
++            directory_entry("Nearest", "http://closest.example", [0, 179]),
++            directory_entry("Offline", offline=True),
++            directory_entry("Disabled", ext_api=0),
++            directory_entry("Invalid API", ext_api=True),
++        ]
++        entries.extend(directory_entry(gps=gps) for gps in (
++            [91, 0], [0, -181], [float("nan"), 0], [False, 0], ["0", 0], [0],
++        ))
++        entries.extend(directory_entry(url=url) for url in (
++            "https://example.org", "http://", "http://user@example.org",
++            "http://example.org:65536", "http://example.org/path",
++            "http://example.org?", "http://exa\tmple.org", "http://[::1]suffix",
++        ))
++        with patch.dict(self.kiwi, urlopen=fixture_open(entries)):
++            choices = list(self.kiwi["nearby_rows"]())
++        self.assertEqual([label for label, _ in choices], [
++            "0 km\tNearest\tclosest.example:80",
++            "111 km\tNear   receiver\t[::1]:80",
++            "1001 km\tFar\tnear.example:8073",
++        ])
++
++    def test_picker_limits_choices_and_keeps_distance_order(self):
++        entries = [directory_entry(str(i), gps=[i, 179]) for i in reversed(range(30))]
++        picker = MagicMock(return_value=subprocess.CompletedProcess([], 130, ""))
++        with patch.dict(self.kiwi, urlopen=fixture_open(entries)), patch(
++            "subprocess.run", picker
++        ):
++            self.assertIsNone(self.kiwi["pick"]("nearby"))
++        self.assertEqual(picker.call_args.args[0], ["fzf", "--no-multi", "--no-sort"])
++        labels = picker.call_args.kwargs["input"].splitlines()
++        self.assertEqual([label.split("\t")[1] for label in labels], list(map(str, range(25))))
++
++    def test_missing_location_unsupported_schema_and_empty_results(self):
++        for fixture, error in (
++            (fixture_open([], location={"loc": "0,181"}), "valid coordinates"),
++            (fixture_open([], location={"loc": "0,1,2"}), "valid coordinates"),
++            (fixture_open([], location={}), "valid coordinates"),
++            (fixture_open([], schema=2), "unsupported KiwiSDR directory schema"),
++            (fixture_open([]), "no eligible public KiwiSDR receivers"),
++        ):
++            with self.subTest(error=error), patch.dict(self.kiwi, urlopen=fixture):
++                with self.assertRaisesRegex(ValueError, error):
++                    self.kiwi["pick"]("nearby")
++
++    def test_network_failure_and_response_limits(self):
++        for url, size, service in (
++            (self.kiwi["IPINFO_URL"], 64 * 1024, "IPinfo"),
++            (self.kiwi["DIRECTORY_URL"], 4 * 1024 * 1024, "KiwiSDR directory"),
++        ):
++            for result, error in (
++                (TimeoutError("timed out"), "timed out"),
++                (io.BytesIO(b" " * (size + 1)), "response too large"),
++                (io.BytesIO(b"{"), "lookup failed"),
++            ):
++                def open_url(request, timeout):
++                    self.assertEqual(timeout, 5)
++                    self.assertEqual(request.get_header("User-agent"), "kiwi-tui")
++                    if request.full_url != url:
++                        return fixture_open([])(request, timeout)
++                    if isinstance(result, Exception):
++                        raise result
++                    return result
++
++                with self.subTest(service=service, error=error), patch.dict(
++                    self.kiwi, urlopen=open_url
++                ):
++                    with self.assertRaisesRegex(ValueError, f"{service}.*{error}"):
++                        self.kiwi["pick"]("nearby")
++
++
+ class KiwiTest(unittest.TestCase):
+     def setUp(self):
+         directory = tempfile.TemporaryDirectory()
+@@ -212,6 +308,87 @@ class KiwiTest(unittest.TestCase):
+         self.assertIn("frequency must be positive", stderr)
+         self.assert_reaped(events)
+ 
++    def test_nearby_entry_points_keep_playback_on_failure_and_switch_selected(self):
++        for fullscreen in (False, True):
++            with self.subTest(fullscreen=fullscreen):
++                self.exercise_nearby_entry_point(fullscreen)
++
++    def exercise_nearby_entry_point(self, fullscreen):
++        kiwi = runpy.run_path(str(KIWI))["pick"].__globals__
++        messages = deque()
++        radio = kiwi["RadioSession"](messages.append)
++        original = kiwi["Receiver"]("Original", "localhost", self.port)
++        chosen = kiwi["Receiver"]("Chosen", "127.0.0.1", self.port)
++        entries = [
++            directory_entry("Unchosen", "http://unselected.example", [0, 178]),
++            directory_entry(chosen.name, f"http://{chosen.address}", [0, 179]),
++        ]
++        playback = MagicMock()
++        playback.finished.is_set.return_value = False
++        replacement = MagicMock()
++        replacement.finished.is_set.return_value = False
++        status = MagicMock(wraps=kiwi["check_status"])
++        config = self.config / "receivers.tsv"
++        saved = config.read_bytes()
++        attempts = 0
++
++        def pick_result(command, **kwargs):
++            nonlocal attempts
++            attempts += 1
++            self.assertEqual(command, ["fzf", "--no-multi", "--no-sort"])
++            self.assertIs(radio.playback, playback)
++            self.assertEqual(radio.selected, original)
++            playback.stop.assert_not_called()
++            if attempts == 1:
++                self.assertEqual(status.call_count, 1)
++                return subprocess.CompletedProcess(command, 130, "")
++            self.assertEqual(status.call_count, attempts - 1)
++            self.server.status_body = b"ext_api=0\n" if attempts == 2 else b"ext_api=2\n"
++            return subprocess.CompletedProcess(command, 0, kwargs["input"].splitlines()[0] + "\n")
++
++        def open_url(request, timeout):
++            if attempts == 1 and open_url.fail_once:
++                open_url.fail_once = False
++                raise TimeoutError("fixture timeout")
++            return fixture_open(entries)(request, timeout)
++
++        open_url.fail_once = True
++        self.server.status_body = b"ext_api=2\n"
++        with patch.dict(kiwi, RadioSession=lambda: radio, Playback=MagicMock(
++            side_effect=[playback, replacement]
++        ), check_status=status, urlopen=open_url), patch.dict(
++            os.environ, self.env
++        ), patch("subprocess.run", side_effect=pick_result):
++            if fullscreen:
++                screen = MagicMock()
++                screen.getmaxyx.return_value = (24, 80)
++                screen.getch.side_effect = list(map(ord, "nnnnq"))
++                with patch("curses.def_prog_mode"), patch("curses.endwin"), patch(
++                    "curses.reset_prog_mode"
++                ):
++                    kiwi["radio_screen"](screen, radio, original, (5010.5, "usb"), messages)
++                output = "\n".join(messages)
++            else:
++                radio.tune(original, 5010.5, "usb")
++                with patch("builtins.input", side_effect=["nearby"] * 4 + ["quit"]), patch(
++                    "sys.stderr", new_callable=io.StringIO
++                ) as stderr:
++                    kiwi["interactive"]()
++                output = stderr.getvalue()
++            calls = kiwi["Playback"].call_args_list
++        self.assertEqual(attempts, 3)
++        self.assertIn("fixture timeout", output)
++        self.assertIn("external API disabled", output)
++        self.assertEqual(status.call_args_list, [
++            call(original, radio.notify, required=False),
++            call(chosen, radio.notify, required=True),
++            call(chosen, radio.notify, required=True),
++        ])
++        self.assertEqual((radio.selected, radio.frequency, radio.mode), (chosen, 5010.5, "usb"))
++        self.assertIn("-f 5010.5 -m usb", " ".join(calls[-1].args[0]))
++        playback.stop.assert_called_once()
++        self.assertEqual(config.read_bytes(), saved)
++
+     def test_aplay_failure_reaps_recorder_and_returns_to_prompt(self):
+         process = self.start(FAIL="aplay")
+         process.stdin.write("receiver\ntune 5000\n")
+-- 
+2.43.0
+

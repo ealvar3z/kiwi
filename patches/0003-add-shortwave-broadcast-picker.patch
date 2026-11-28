@@ -1,0 +1,347 @@
+From 97642b6d2ad201c4ed6f950758f581d9a91e675d Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 28 Nov 2026 16:14:36 -0500
+Subject: [PATCH 3/3] Add shortwave broadcast schedule picker
+
+---
+ HOW_TO_USE.md |  15 ++++++++
+ README.md     |   6 ++-
+ kiwi          | 105 ++++++++++++++++++++++++++++++++++++++++----------
+ test_kiwi.py  |  76 ++++++++++++++++++++++++++++++++++++
+ 4 files changed, 180 insertions(+), 22 deletions(-)
+
+diff --git a/HOW_TO_USE.md b/HOW_TO_USE.md
+index 735e124..6e82e67 100644
+--- a/HOW_TO_USE.md
++++ b/HOW_TO_USE.md
+@@ -96,6 +96,21 @@ Each search exposes your public IP to IPinfo to estimate your location.
+ Distances may reflect the location of your VPN or ISP exit point.
+ [IPinfo legacy API reference](https://support.ipinfo.io/hc/en-us/articles/34121895556242-Legacy-Free-API-vs-IPinfo-Lite)
+ 
++## Find shortwave broadcasts
++
++Enter `broadcast` at the prompt or press `b` in the fullscreen radio. Type a
++station name or call sign such as `WRMI` in the picker. Rows show frequency,
++scheduled UTC hours and days, and EiBi's country, language, and target-area
++codes. Press Enter to tune the current receiver in AM, or Escape to keep
++listening. If you have yet to choose a receiver, the radio sets the frequency
++for when you select one.
++
++The picker downloads the current seasonal [EiBi schedule](https://www.eibispace.de/)
++from the [SkyWave HTTPS mirror](https://github.com/cdburgess75/SkyWave/tree/data).
++Schedules include broadcasts at other times, and reception depends on
++propagation and where the KiwiSDR is located. Your saved station presets are
++still available with `station` or `s`.
++
+ ## Edit your lists and check failures
+ 
+ In `$config_dir/receivers.tsv`, each row contains a name, host, and port. In
+diff --git a/README.md b/README.md
+index 971b854..fcc1ed3 100644
+--- a/README.md
++++ b/README.md
+@@ -3,8 +3,10 @@
+ `kiwi` is a Linux command-line radio for KiwiSDR receivers. It supports AM,
+ USB, and LSB, with `fzf` pickers for receivers and stations and a foreground
+ command for scripts. Use `nearby` at the prompt or `n` in the fullscreen
+-radio to find public receivers near your approximate IP location. The controller uses the Python standard library and
+-pipes WAV audio from the bundled KiwiSDR recorder into ALSA’s `aplay`.
++radio to find public receivers near your approximate IP location. Use
++`broadcast` or `b` to search shortwave schedules by station name. The controller
++uses the Python standard library and pipes WAV audio from the bundled KiwiSDR
++recorder into ALSA’s `aplay`.
+ 
+ See [HOW_TO_USE.md](HOW_TO_USE.md) for installation, playback examples, and
+ instructions for editing the receiver and station lists.
+diff --git a/kiwi b/kiwi
+index 2ee3a46..cca7de4 100755
+--- a/kiwi
++++ b/kiwi
+@@ -4,12 +4,16 @@
+ import argparse
+ from collections import deque
+ import curses
++import csv
++from datetime import date, datetime, timedelta, timezone
+ import http.client
++import io
+ import ipaddress
+ import json
+ import math
+ import os
+ from pathlib import Path
++import re
+ import shutil
+ import subprocess
+ import sys
+@@ -27,6 +31,8 @@ MODES = ("am", "usb", "lsb")
+ DEFAULT_PORT = 8073
+ IPINFO_URL = "https://ipinfo.io/json"
+ DIRECTORY_URL = "https://cdn.aethersdr.com/kiwi.json"
++EIBI_MIRROR = "https://raw.githubusercontent.com/cdburgess75/SkyWave/data"
++UTC_TIME = r"(?:[01][0-9]|2[0-3])[0-5][0-9]"
+ 
+ 
+ def report(message):
+@@ -114,15 +120,23 @@ def rows(kind):
+             yield line.rstrip("\n"), selection
+ 
+ 
+-def fetch_json(url, limit, service):
++def fetch_bytes(url, limit, service):
+     try:
+         request = Request(url, headers={"User-Agent": "kiwi-tui"})
+         with urlopen(request, timeout=5) as response:
+             payload = response.read(limit + 1)
+         if len(payload) > limit:
+             raise ValueError("response too large")
++        return payload
++    except (OSError, http.client.HTTPException, ValueError) as error:
++        raise ValueError(f"{service} lookup failed: {error}") from None
++
++
++def fetch_json(url, limit, service):
++    payload = fetch_bytes(url, limit, service)
++    try:
+         return json.loads(payload)
+-    except (OSError, http.client.HTTPException, ValueError, RecursionError) as error:
++    except (ValueError, RecursionError) as error:
+         raise ValueError(f"{service} lookup failed: {error}") from None
+ 
+ 
+@@ -161,16 +175,17 @@ def directory_receiver(entry):
+     selected = endpoint(parsed.netloc)
+     port = 80 if parsed.port is None else selected.port
+     name = entry.get("name")
+-    if isinstance(name, str):
+-        name = "".join(
+-            " " if unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} else char
+-            for char in name
+-        ).strip()
+-    else:
+-        name = ""
++    name = display_text(name) if isinstance(name, str) else ""
+     return Receiver(name or selected.host, selected.host, port)
+ 
+ 
++def display_text(value):
++    return "".join(
++        " " if unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} else char
++        for char in value
++    ).strip()
++
++
+ def nearby_rows():
+     location = fetch_json(IPINFO_URL, 64 * 1024, "IPinfo")
+     loc = location.get("loc") if isinstance(location, dict) else None
+@@ -209,12 +224,61 @@ def nearby_rows():
+         yield f"{distance:.0f} km\t{selected.name}\t{selected.address}", selected
+ 
+ 
++def eibi_season(day):
++    # The ITU seasonal schedule changes on the last Sunday in March and October.
++    march = date(day.year, 3, 31)
++    october = date(day.year, 10, 31)
++    summer_start = march - timedelta(days=march.isoweekday() % 7)
++    winter_start = october - timedelta(days=october.isoweekday() % 7)
++    if day < summer_start:
++        return f"b{(day.year - 1) % 100:02d}"
++    return f"{'a' if day < winter_start else 'b'}{day.year % 100:02d}"
++
++
++def broadcast_rows():
++    season = eibi_season(datetime.now(timezone.utc).date())
++    payload = fetch_bytes(f"{EIBI_MIRROR}/sked-{season}.csv", 4 * 1024 * 1024, "EiBi schedule")
++    # EiBi distributes the CSV as a legacy Western European text file.
++    schedule = payload.decode("latin-1")
++    for row in csv.reader(io.StringIO(schedule, newline=""), delimiter=";"):
++        if len(row) < 11:
++            continue
++        frequency, hours, days, country, name, language, target, _, code = (
++            display_text(field) for field in row[:9]
++        )
++        if (
++            not name or not language or language.startswith("-")
++            or code not in {"0", "1", "2", "3", "4", "5", "6"}
++            or not re.fullmatch(rf"{UTC_TIME}-(?:{UTC_TIME}|2400)", hours)
++        ):
++            continue
++        try:
++            frequency, mode = tuning(frequency, "am")
++        except ValueError:
++            continue
++        if not 2300 <= frequency <= 30000:
++            continue
++        window = f"{hours[:2]}:{hours[2:4]}–{hours[5:7]}:{hours[7:]} UTC"
++        days = days or "daily"
++        details = " ".join(field for field in (country, language, target) if field)
++        yield f"{name}\t{frequency:g} kHz\t{window} {days}\t{details}", (frequency, mode)
++
++
+ def pick(kind):
+-    choices = dict(nearby_rows() if kind == "nearby" else rows(kind))
++    if kind == "nearby":
++        choices = dict(nearby_rows())
++        empty = "no eligible public KiwiSDR receivers in the directory"
++    elif kind == "broadcast":
++        try:
++            choices = dict(broadcast_rows())
++        except csv.Error as error:
++            raise ValueError(f"invalid EiBi schedule: {error}") from None
++        empty = "no shortwave broadcasts found in the EiBi schedule"
++    else:
++        choices = dict(rows(kind))
++        empty = f"no {kind} configured"
+     if not choices:
+-        if kind == "nearby":
+-            raise ValueError("no eligible public KiwiSDR receivers in the directory")
+-        raise ValueError(f"no {kind} configured")
++        raise ValueError(empty)
+     command = ["fzf", "--no-multi"]
+     if kind == "nearby":
+         command.append("--no-sort")
+@@ -400,7 +464,7 @@ def manual_tuning(args, mode):
+ 
+ def interactive():
+     radio = RadioSession()
+-    print("Commands: receiver, nearby, station, tune <kHz> [mode], stop, quit")
++    print("Commands: receiver, nearby, station, broadcast, tune <kHz> [mode], stop, quit")
+     try:
+         while True:
+             label = radio.selected.name if radio.selected else "no receiver"
+@@ -418,14 +482,14 @@ def interactive():
+                     selected = pick(kind)
+                     if selected is not None:
+                         radio.tune(selected, radio.frequency, radio.mode, require_status=kind == "nearby")
+-                elif action == "station" and not args:
+-                    station = pick("stations")
++                elif action in ("station", "broadcast") and not args:
++                    station = pick("stations" if action == "station" else "broadcast")
+                     if station is not None:
+                         radio.tune(radio.selected, *station)
+                 elif action == "tune":
+                     radio.tune(radio.selected, *manual_tuning(args, radio.mode))
+                 else:
+-                    raise ValueError("use receiver, nearby, station, tune <kHz> [mode], stop, or quit")
++                    raise ValueError("use receiver, nearby, station, broadcast, tune <kHz> [mode], stop, or quit")
+             except (OSError, ValueError) as error:
+                 report(error)
+     except EOFError:
+@@ -501,7 +565,8 @@ def radio_screen(screen, radio, start_receiver, start_tuning, messages):
+             screen_line(screen, 0, label)
+             screen_line(screen, 1, f"{radio.dial}  {'Playing' if playing else 'Stopped'}")
+             screen_line(screen, 3, "h/l ±1 kHz   j/k ±5 kHz   t Enter frequency")
+-            screen_line(screen, 4, "r Receiver   n Nearby   s Station   x Stop   q Quit")
++            screen_line(screen, 4, "r Receiver   n Nearby   s Station   b Broadcast")
++            screen_line(screen, 5, "x Stop   q Quit")
+             screen_line(screen, 6, message)
+             screen.refresh()
+             visible_state = state
+@@ -526,8 +591,8 @@ def radio_screen(screen, radio, start_receiver, start_tuning, messages):
+                 visible_state = None
+                 if selected is not None:
+                     radio.tune(selected, radio.frequency, radio.mode, require_status=kind == "nearby")
+-            elif key == ord("s"):
+-                target = screen_picker(screen, "stations")
++            elif key in (ord("s"), ord("b")):
++                target = screen_picker(screen, "stations" if key == ord("s") else "broadcast")
+                 visible_state = None
+                 if target is not None:
+                     radio.tune(radio.selected, *target)
+diff --git a/test_kiwi.py b/test_kiwi.py
+index f23c0de..fe15484 100644
+--- a/test_kiwi.py
++++ b/test_kiwi.py
+@@ -1,6 +1,7 @@
+ """End-to-end tests for the kiwi controller using local fixtures."""
+ 
+ from collections import deque
++from datetime import date
+ import http.server
+ import io
+ import json
+@@ -170,6 +171,81 @@ class NearbyTest(unittest.TestCase):
+                         self.kiwi["pick"]("nearby")
+ 
+ 
++class BroadcastTest(unittest.TestCase):
++    schedule = (
++        "kHz:75;Time(UTC):93;Days:59;ITU:49;Station:201;Lng:49;Target:62;Remarks:135;P:35;Start:60;Stop:60;\r\n"
++        "9955;2300-2400;;USA;WRMI Radio Miami Int.;E;Car;o;1;;\r\n"
++        "6000.5;1800-1830;Mo-Fr;F;Radio Test\x1b café;F;Eu;;1;;\r\n"
++        "1000;0000-2400;;USA;Outside shortwave;E;NAm;;1;;\r\n"
++        "7000;0000-2400;;USA;Utility;E;NAm;;91;;\r\n"
++        "7050;0000-2400;;USA;Inactive;E;NAm;;8;;\r\n"
++        "7100;0060-0000;;USA;Bad time;E;NAm;;1;;\r\n"
++        "nan;0000-0000;;USA;Bad frequency;E;NAm;;1;;\r\n"
++    ).encode("latin-1")
++
++    def setUp(self):
++        self.kiwi = runpy.run_path(str(KIWI))["pick"].__globals__
++
++    def test_eibi_season_rollover(self):
++        for day, season in (
++            (date(2026, 1, 1), "b25"),
++            (date(2026, 3, 28), "b25"),
++            (date(2026, 3, 29), "a26"),
++            (date(2026, 10, 24), "a26"),
++            (date(2026, 10, 25), "b26"),
++        ):
++            with self.subTest(day=day):
++                self.assertEqual(self.kiwi["eibi_season"](day), season)
++
++    def test_picker_parses_eibi_and_returns_tuning(self):
++        open_url = MagicMock(return_value=io.BytesIO(self.schedule))
++        picker = MagicMock(side_effect=lambda command, **kwargs: subprocess.CompletedProcess(
++            command, 0, kwargs["input"].splitlines()[0] + "\n"
++        ))
++        with patch.dict(self.kiwi, urlopen=open_url, eibi_season=lambda _: "b26"), patch(
++            "subprocess.run", picker
++        ):
++            self.assertEqual(self.kiwi["pick"]("broadcast"), (9955.0, "am"))
++        request, = open_url.call_args.args
++        self.assertTrue(request.full_url.endswith("/sked-b26.csv"))
++        self.assertEqual(open_url.call_args.kwargs["timeout"], 5)
++        self.assertEqual(picker.call_args.kwargs["input"].splitlines(), [
++            "WRMI Radio Miami Int.\t9955 kHz\t23:00–24:00 UTC daily\tUSA E Car",
++            "Radio Test  café\t6000.5 kHz\t18:00–18:30 UTC Mo-Fr\tF F Eu",
++        ])
++
++    def test_broadcast_entry_points_keep_receiver_and_tune_only_on_selection(self):
++        for fullscreen in (False, True):
++            with self.subTest(fullscreen=fullscreen):
++                radio = MagicMock()
++                radio.playback = None
++                receiver = self.kiwi["endpoint"]("example.org")
++                radio.selected, radio.dial = receiver, "5000 kHz USB"
++                picker = MagicMock(side_effect=[ValueError("schedule unavailable"), None, (9955, "am")])
++                messages = deque()
++                with patch.dict(self.kiwi, pick=picker, RadioSession=lambda: radio):
++                    if fullscreen:
++                        screen = MagicMock()
++                        screen.getmaxyx.return_value = (24, 80)
++                        screen.getch.side_effect = list(map(ord, "bbbq"))
++                        with patch("curses.def_prog_mode"), patch("curses.endwin"), patch(
++                            "curses.reset_prog_mode"
++                        ):
++                            self.kiwi["radio_screen"](screen, radio, receiver, (5000, "usb"), messages)
++                        self.assertIn("schedule unavailable", messages)
++                        self.assertEqual(
++                            radio.tune.call_args_list, [call(receiver, 5000, "usb"), call(receiver, 9955, "am")]
++                        )
++                    else:
++                        with patch("builtins.input", side_effect=["broadcast"] * 3 + ["quit"]), patch(
++                            "sys.stderr", new_callable=io.StringIO
++                        ) as stderr, patch("sys.stdout", new_callable=io.StringIO):
++                            self.kiwi["interactive"]()
++                        self.assertIn("schedule unavailable", stderr.getvalue())
++                        radio.tune.assert_called_once_with(receiver, 9955, "am")
++                self.assertEqual(picker.call_args_list, [call("broadcast")] * 3)
++
++
+ class KiwiTest(unittest.TestCase):
+     def setUp(self):
+         directory = tempfile.TemporaryDirectory()
+-- 
+2.43.0
+

@@ -1,0 +1,431 @@
+From 53b65ea2604513a650ae9a1d74e61082e8bae724 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 28 Nov 2026 15:41:50 -0500
+Subject: [PATCH 1/1] Add curses radio UI with Vim tuning keys
+
+---
+ HOW_TO_USE.md |  17 ++++
+ README.md     |   1 +
+ kiwi          | 234 +++++++++++++++++++++++++++++++++++++++++---------
+ test_kiwi.py  |  30 +++++++
+ 4 files changed, 242 insertions(+), 40 deletions(-)
+
+diff --git a/HOW_TO_USE.md b/HOW_TO_USE.md
+index 0421a7c..533aa71 100644
+--- a/HOW_TO_USE.md
++++ b/HOW_TO_USE.md
+@@ -66,6 +66,23 @@ At the prompt, run these commands in order:
+ For a silent interactive test, start the prompt with `KIWI_ALSA_DEVICE=null uv run ./kiwi`.
+ A `tune` command without a mode keeps the current mode.
+ 
++## Tune with Vim-style keys
++
++Start the fullscreen radio with `uv run ./kiwi ui`. Press `r` to choose a
++receiver, then `t` to enter a frequency such as `9955 am` or `s` to pick a
++station. You can also start tuned:
++
++```sh
++uv run ./kiwi ui --receiver k4jk-1.proxy.kiwisdr.com:8073 --freq 9955 --mode am
++```
++
++- `h` lowers the frequency by 1 kHz and `l` raises it by 1 kHz.
++- `j` lowers the frequency by 5 kHz and `k` raises it by 5 kHz.
++- `x` stops playback and `q` quits.
++
++The tuning keys keep the current mode. Each retune briefly restarts playback.
++Run `uv run ./kiwi` to use the original command prompt.
++
+ ## Edit your lists and check failures
+ 
+ In `$config_dir/receivers.tsv`, each row contains a name, host, and port. In
+diff --git a/README.md b/README.md
+index cfdfa02..ce09bdb 100644
+--- a/README.md
++++ b/README.md
+@@ -10,6 +10,7 @@ instructions for editing the receiver and station lists.
+ 
+ ```sh
+ uv run ./kiwi
++uv run ./kiwi ui
+ uv run ./kiwi listen --receiver HOST[:PORT] --freq 5000 --mode am
+ uv run ./kiwi receivers
+ uv run ./kiwi stations
+diff --git a/kiwi b/kiwi
+index 44f37dd..17da6a4 100755
+--- a/kiwi
++++ b/kiwi
+@@ -2,6 +2,8 @@
+ """Play KiwiSDR audio through kiwirecorder and ALSA."""
+ 
+ import argparse
++from collections import deque
++import curses
+ import http.client
+ import ipaddress
+ import math
+@@ -10,6 +12,7 @@ from pathlib import Path
+ import shutil
+ import subprocess
+ import sys
++import tempfile
+ import threading
+ import time
+ from dataclasses import dataclass
+@@ -129,7 +132,7 @@ def pick(kind):
+     return selected
+ 
+ 
+-def check_status(selected):
++def check_status(selected, notify=report):
+     connection = http.client.HTTPConnection(selected.host, selected.port, timeout=2)
+     try:
+         connection.request("GET", "/status")
+@@ -146,7 +149,7 @@ def check_status(selected):
+         if not flags:
+             raise ValueError("status did not report ext_api")
+     except (OSError, http.client.HTTPException, ValueError) as error:
+-        report(f"{selected.address} status unavailable ({error}); trying once")
++        notify(f"{selected.address} status unavailable ({error}); trying once")
+         return
+     finally:
+         connection.close()
+@@ -178,7 +181,8 @@ def commands(selected, frequency, mode):
+ 
+ 
+ class Playback:
+-    def __init__(self, record, play):
++    def __init__(self, record, play, *, notify=report, stderr=None):
++        self.notify = notify
+         self.children = {}
+         self.stopping = threading.Event()
+         self.finished = threading.Event()
+@@ -186,11 +190,13 @@ class Playback:
+         try:
+             recorder = subprocess.Popen(
+                 record, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+-                start_new_session=True,
++                stderr=stderr, start_new_session=True,
+             )
+             self.children["kiwirecorder.py"] = recorder
+             with recorder.stdout:
+-                player = subprocess.Popen(play, stdin=recorder.stdout, start_new_session=True)
++                player = subprocess.Popen(
++                    play, stdin=recorder.stdout, stderr=stderr, start_new_session=True,
++                )
+                 self.children["aplay"] = player
+             self.monitor = threading.Thread(target=self.watch)
+             self.monitor.start()
+@@ -226,7 +232,7 @@ class Playback:
+                 if failures and not self.stopping.is_set():
+                     self.result = 1
+                     for name, code in failures:
+-                        report(f"{name} exited with status {code}")
++                        self.notify(f"{name} exited with status {code}")
+                 break
+         finally:
+             try:
+@@ -243,60 +249,200 @@ class Playback:
+         return self.result
+ 
+ 
++class RadioSession:
++    def __init__(self, notify=report, stderr=None):
++        self.selected = None
++        self.frequency = None
++        self.mode = "am"
++        self.playback = None
++        self.notify = notify
++        self.stderr = stderr
++
++    @property
++    def dial(self):
++        if self.frequency is None:
++            return "untuned"
++        return f"{self.frequency:g} kHz {self.mode.upper()}"
++
++    def tune(self, selected, frequency, mode):
++        if selected is not None:
++            if frequency is None:
++                check_status(selected, self.notify)
++            else:
++                pipeline = commands(selected, frequency, mode)
++                check_status(selected, self.notify)
++                self.stop()
++                if self.stderr is not None:
++                    self.stderr.seek(0)
++                    self.stderr.truncate()
++                self.playback = Playback(*pipeline, notify=self.notify, stderr=self.stderr)
++        self.selected, self.frequency, self.mode = selected, frequency, mode
++
++    def stop(self):
++        if self.playback:
++            self.playback.stop()
++            self.playback = None
++
++
++def manual_tuning(args, mode):
++    if not 1 <= len(args) <= 2:
++        raise ValueError("enter a frequency in kHz and an optional mode")
++    return tuning(args[0], args[1] if len(args) == 2 else mode)
++
++
+ def interactive():
+-    selected = None
+-    frequency = None
+-    mode = "am"
+-    playback = None
++    radio = RadioSession()
+     print("Commands: receiver, station, tune <kHz> [mode], stop, quit")
+     try:
+         while True:
+-            label = selected.name if selected else "no receiver"
+-            dial = f"{frequency:g} kHz {mode.upper()}" if frequency is not None else "untuned"
+-            words = input(f"kiwi [{label} | {dial}]> ").split()
++            label = radio.selected.name if radio.selected else "no receiver"
++            words = input(f"kiwi [{label} | {radio.dial}]> ").split()
+             if not words:
+                 continue
+             action, *args = words
+             try:
+-                next_receiver, next_frequency, next_mode = selected, frequency, mode
+                 if action == "quit" and not args:
+                     break
+                 if action == "stop" and not args:
+-                    if playback:
+-                        playback.stop()
+-                        playback = None
+-                    continue
+-                if action == "receiver" and not args:
+-                    next_receiver = pick("receivers")
+-                    if next_receiver is None:
+-                        continue
++                    radio.stop()
++                elif action == "receiver" and not args:
++                    selected = pick("receivers")
++                    if selected is not None:
++                        radio.tune(selected, radio.frequency, radio.mode)
+                 elif action == "station" and not args:
+                     station = pick("stations")
+-                    if station is None:
+-                        continue
+-                    next_frequency, next_mode = station
+-                elif action == "tune" and len(args) in (1, 2):
+-                    next_frequency, next_mode = tuning(args[0], args[1] if len(args) == 2 else mode)
++                    if station is not None:
++                        radio.tune(radio.selected, *station)
++                elif action == "tune":
++                    radio.tune(radio.selected, *manual_tuning(args, radio.mode))
+                 else:
+                     raise ValueError("use receiver, station, tune <kHz> [mode], stop, or quit")
+-
+-                if next_receiver and next_frequency is not None:
+-                    pipeline = commands(next_receiver, next_frequency, next_mode)
+-                    check_status(next_receiver)
+-                    if playback:
+-                        playback.stop()
+-                        playback = None
+-                    playback = Playback(*pipeline)
+-                elif action == "receiver":
+-                    check_status(next_receiver)
+-                selected, frequency, mode = next_receiver, next_frequency, next_mode
+             except (OSError, ValueError) as error:
+                 report(error)
+     except EOFError:
+         print()
+     finally:
+-        if playback:
+-            playback.stop()
++        radio.stop()
++    return 0
++
++
++TUNING_KEYS = {ord("h"): -1, ord("l"): 1, ord("j"): -5, ord("k"): 5}
++
++
++def screen_line(screen, row, text):
++    height, width = screen.getmaxyx()
++    if row < height and width > 1:
++        # Keep the final column clear so curses never writes to the bottom-right cell.
++        screen.addnstr(row, 0, text, width - 1)
++
++
++def screen_picker(screen, kind):
++    curses.def_prog_mode()
++    curses.endwin()
++    try:
++        return pick(kind)
++    finally:
++        curses.reset_prog_mode()
++        screen.clearok(True)
++
++
++def screen_tuning(screen, mode):
++    screen.erase()
++    screen_line(screen, 0, "Frequency in kHz and optional mode (example: 9955 am)")
++    height, width = screen.getmaxyx()
++    if height < 2 or width < 3:
++        raise ValueError("enlarge the terminal to enter a frequency")
++    screen.move(1, 0)
++    screen.timeout(-1)
++    curses.echo()
++    try:
++        entry = screen.getstr(min(width - 1, 64)).decode()
++    finally:
++        curses.noecho()
++        screen.timeout(100)
++    if entry.strip():
++        return manual_tuning(entry.split(), mode)
++    return None
++
++
++def radio_screen(screen, radio, start_receiver, start_tuning, messages):
++    screen.timeout(100)
++    try:
++        radio.tune(start_receiver, *start_tuning)
++    except (OSError, ValueError) as error:
++        messages.append(str(error))
++    visible_state = None
++    while True:
++        playback = radio.playback
++        playing = playback is not None and not playback.finished.is_set()
++        if playback and not playing:
++            if playback.result:
++                radio.stderr.seek(0, os.SEEK_END)
++                radio.stderr.seek(max(0, radio.stderr.tell() - 4096))
++                details = radio.stderr.read().decode(errors="replace").strip().splitlines()
++                if details:
++                    messages.append(details[-1])
++            radio.stop()
++
++        label = radio.selected.name if radio.selected else "No receiver selected"
++        message = messages[-1] if messages else ""
++        state = label, radio.dial, playing, message, screen.getmaxyx()
++        if state != visible_state:
++            screen.erase()
++            screen_line(screen, 0, label)
++            screen_line(screen, 1, f"{radio.dial}  {'Playing' if playing else 'Stopped'}")
++            screen_line(screen, 3, "h/l ±1 kHz   j/k ±5 kHz   t Enter frequency")
++            screen_line(screen, 4, "r Receiver   s Station   x Stop   q Quit")
++            screen_line(screen, 6, message)
++            screen.refresh()
++            visible_state = state
++
++        key = screen.getch()
++        if key == ord("q"):
++            return
++        try:
++            if key in TUNING_KEYS:
++                if radio.frequency is None:
++                    raise ValueError("Set a starting frequency with t or s")
++                target = radio.frequency + TUNING_KEYS[key]
++                radio.tune(radio.selected, *tuning(str(target), radio.mode))
++            elif key == ord("t"):
++                target = screen_tuning(screen, radio.mode)
++                visible_state = None
++                if target is not None:
++                    radio.tune(radio.selected, *target)
++            elif key == ord("r"):
++                selected = screen_picker(screen, "receivers")
++                visible_state = None
++                if selected is not None:
++                    radio.tune(selected, radio.frequency, radio.mode)
++            elif key == ord("s"):
++                target = screen_picker(screen, "stations")
++                visible_state = None
++                if target is not None:
++                    radio.tune(radio.selected, *target)
++            elif key == ord("x"):
++                radio.stop()
++            elif key == curses.KEY_RESIZE:
++                visible_state = None
++        except (OSError, ValueError, curses.error) as error:
++            messages.append(str(error))
++            visible_state = None
++
++
++def fullscreen(selected, start_tuning):
++    if not sys.stdin.isatty() or not sys.stdout.isatty():
++        raise ValueError("kiwi ui requires an interactive terminal")
++
++    messages = deque(maxlen=1)
++    with tempfile.TemporaryFile() as stderr:
++        radio = RadioSession(messages.append, stderr)
++        try:
++            curses.wrapper(radio_screen, radio, selected, start_tuning, messages)
++        except curses.error as error:
++            raise ValueError(f"could not initialize the terminal: {error}") from error
++        finally:
++            radio.stop()
+     return 0
+ 
+ 
+@@ -307,6 +453,10 @@ def main():
+     listen.add_argument("--receiver", required=True, metavar="HOST[:PORT]")
+     listen.add_argument("--freq", required=True, metavar="KHZ")
+     listen.add_argument("--mode", default="am", metavar="MODE")
++    ui = actions.add_parser("ui", help="open the fullscreen radio")
++    ui.add_argument("--receiver", metavar="HOST[:PORT]")
++    ui.add_argument("--freq", metavar="KHZ")
++    ui.add_argument("--mode", default="am", type=str.lower, choices=MODES)
+     actions.add_parser("receivers", help="print receiver TSV rows")
+     actions.add_parser("stations", help="print station TSV rows")
+     args = parser.parse_args()
+@@ -320,6 +470,10 @@ def main():
+                 return playback.wait()
+             finally:
+                 playback.stop()
++        if args.action == "ui":
++            selected = endpoint(args.receiver) if args.receiver is not None else None
++            start_tuning = (None, args.mode) if args.freq is None else tuning(args.freq, args.mode)
++            return fullscreen(selected, start_tuning)
+         if args.action in ("receivers", "stations"):
+             for line, _ in list(rows(args.action)):
+                 print(line)
+diff --git a/test_kiwi.py b/test_kiwi.py
+index c5f601e..c399f9d 100644
+--- a/test_kiwi.py
++++ b/test_kiwi.py
+@@ -3,6 +3,7 @@
+ import http.server
+ import os
+ from pathlib import Path
++import pty
+ import runpy
+ import signal
+ import subprocess
+@@ -159,6 +160,35 @@ class KiwiTest(unittest.TestCase):
+         self.assertEqual(process.returncode, 130)
+         self.assert_reaped(events)
+ 
++    def test_curses_tuning_keys_and_manual_entry(self):
++        master, slave = pty.openpty()
++        self.addCleanup(os.close, master)
++        try:
++            process = subprocess.Popen(
++                [sys.executable, KIWI, "ui", "--receiver", self.address, "--freq", "9950"],
++                stdin=slave, stdout=slave, stderr=slave,
++                env=dict(self.env, TERM="xterm", LINES="24", COLUMNS="80"),
++            )
++        finally:
++            os.close(slave)
++        self.addCleanup(self.close, process)
++        initial = self.events(2)
++        os.write(master, b"k")
++        coarse = self.events(4)
++        self.assert_reaped(initial)
++        self.assertTrue(any("-f 9955.0 -m am" in " ".join(line) for line in coarse[2:]))
++        os.write(master, b"h")
++        fine = self.events(6)
++        self.assert_reaped(coarse)
++        self.assertTrue(any("-f 9954.0 -m am" in " ".join(line) for line in fine[4:]))
++        os.write(master, b"t10000 usb\n")
++        manual = self.events(8)
++        self.assert_reaped(fine)
++        self.assertTrue(any("-f 10000.0 -m usb" in " ".join(line) for line in manual[6:]))
++        os.write(master, b"q")
++        self.assertEqual(process.wait(timeout=4), 0)
++        self.assert_reaped(manual)
++
+     def test_cancel_and_invalid_tune_keep_playing_then_retune(self):
+         process = self.start()
+         process.stdin.write("receiver\ntune 5000\n")

@@ -1,61 +1,28 @@
-# Python
+# Python bytecode and test output
 __pycache__/
 *.py[cod]
-*$py.class
-*.so
-.Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local Python environments and build output
+/.venv/
+/venv/
+/env/
+/ENV/
+/build/
+/dist/
 *.egg-info/
-.installed.cfg
-*.egg
-MANIFEST
 
-# Virtual environments
-venv/
-ENV/
-env/
+# Local recordings and logs
+/*.wav
+/recordings/
+*.log
 
-# IDE
-.vscode/
-.idea/
+# Editor and local configuration
+/.idea/
+/.vscode/
 *.swp
-*.swo
 *~
 .DS_Store
-
-# Local data
-recordings/*.wav
-recordings/*.txt
-transcripts/
-.cache/
-.claude/
-
-# Keep recordings directory structure
-!recordings/.gitkeep
-!recordings/mw_stations.json
-!recordings/eibi_stations.csv
-
-# Test files
-test_audio_*.wav
-20*.wav
-
-# Symlinks
-mlx_models
-
-# Local configuration
 *.local
-
-# Temporary files
-*.tmp
-*.log

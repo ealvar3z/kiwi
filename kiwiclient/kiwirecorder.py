@@ -1733,8 +1733,11 @@ def main():
     if gopt.gc_stats:
         logging.debug('gc %s' % gc.garbage)
 
+    if gopt.netcat and gopt.connect_retries == 1 and not gopt.is_kiwi_tdoa:
+        return int(any(opt.status for opt in options))
+
 if __name__ == '__main__':
     #import faulthandler
     #faulthandler.enable()
-    main()
+    raise SystemExit(main())
 # EOF

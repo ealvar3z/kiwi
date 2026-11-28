@@ -1,0 +1,755 @@
+#!/usr/bin/env python3
+"""Play KiwiSDR audio through kiwirecorder and ALSA."""
+
+import argparse
+from collections import deque
+import curses
+import csv
+from datetime import date, datetime, timedelta, timezone
+import http.client
+import io
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+
+from radio_map import WorldMap, map_size, render, site_key
+
+
+ROOT = Path(__file__).resolve().parent
+MODES = ("am", "usb", "lsb")
+DEFAULT_PORT = 8073
+IPINFO_URL = "https://ipinfo.io/json"
+DIRECTORY_URL = "https://cdn.aethersdr.com/kiwi.json"
+EIBI_MIRROR = "https://raw.githubusercontent.com/cdburgess75/SkyWave/data"
+UTC_TIME = r"(?:[01][0-9]|2[0-3])[0-5][0-9]"
+
+
+def report(message):
+    print(f"kiwi: {message}", file=sys.stderr, flush=True)
+
+
+@dataclass(frozen=True)
+class Receiver:
+    name: str
+    host: str
+    port: int
+
+    @property
+    def address(self):
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"{host}:{self.port}"
+
+
+def receiver(name, host, port):
+    if ":" in host:
+        ipaddress.IPv6Address(host)
+    elif (
+        not host.isascii()
+        or not (host[0].isalnum() or host[0] == "_")
+        or any(not (char.isalnum() or char in "_.-") for char in host)
+    ):
+        raise ValueError(f"invalid receiver host {host!r}")
+    if not 1 <= port <= 65535:
+        raise ValueError(f"invalid receiver port {port!r}")
+    return Receiver(name, host, port)
+
+
+def endpoint(value):
+    parsed = urlsplit(f"//{value}")
+    host = parsed.hostname
+    if not host or parsed.netloc != value or parsed.username is not None:
+        raise ValueError("expected HOST[:PORT] or [IPv6][:PORT]")
+    port = parsed.port
+    authority_host = parsed.netloc.rsplit(":", 1)[0] if port is not None else parsed.netloc
+    # Match the whole host field, including brackets around IPv6 literals.
+    expected_host = f"[{host}]" if ":" in host else host
+    if authority_host.lower() != expected_host.lower():
+        raise ValueError("expected HOST[:PORT] or [IPv6][:PORT]")
+    return receiver(value, host, DEFAULT_PORT if port is None else port)
+
+
+def tuning(frequency, mode):
+    try:
+        frequency = float(frequency)
+    except ValueError:
+        raise ValueError("frequency must be a number in kHz") from None
+    if not math.isfinite(frequency) or frequency <= 0:
+        raise ValueError("frequency must be positive and finite")
+    mode = mode.lower()
+    if mode not in MODES:
+        raise ValueError("mode must be AM, USB, or LSB")
+    return frequency, mode
+
+
+def rows(kind):
+    directory = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    path = directory / "kiwi" / f"{kind}.tsv"
+    try:
+        source = path.open(encoding="utf-8")
+    except FileNotFoundError:
+        path = ROOT / "presets" / path.name
+        source = path.open(encoding="utf-8")
+    with source:
+        for number, line in enumerate(source, 1):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            fields = line.rstrip("\n").split("\t")
+            try:
+                if len(fields) != 3 or any(not field.strip() for field in fields):
+                    raise ValueError("expected three nonempty tab-separated fields")
+                if kind == "receivers":
+                    name, host, port = fields
+                    if not port.isascii() or not port.isdecimal():
+                        raise ValueError(f"invalid receiver port {port!r}")
+                    selection = receiver(name, host, int(port))
+                else:
+                    selection = tuning(*fields[1:])
+            except ValueError as error:
+                raise ValueError(f"{path}:{number}: {error}") from None
+            yield line.rstrip("\n"), selection
+
+
+def fetch_bytes(url, limit, service):
+    try:
+        request = Request(url, headers={"User-Agent": "kiwi-tui"})
+        with urlopen(request, timeout=5) as response:
+            payload = response.read(limit + 1)
+        if len(payload) > limit:
+            raise ValueError("response too large")
+        return payload
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        raise ValueError(f"{service} lookup failed: {error}") from None
+
+
+def fetch_json(url, limit, service):
+    payload = fetch_bytes(url, limit, service)
+    try:
+        return json.loads(payload)
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"{service} lookup failed: {error}") from None
+
+
+def coordinates(latitude, longitude):
+    if (
+        type(latitude) not in (int, float)
+        or type(longitude) not in (int, float)
+        or not -90 <= latitude <= 90
+        or not -180 <= longitude <= 180
+    ):
+        raise ValueError("invalid coordinates")
+    return math.radians(latitude), math.radians(longitude)
+
+
+def distance_km(origin, target):
+    lat, lon = origin
+    target_lat, target_lon = target
+    haversine = (
+        math.sin((target_lat - lat) / 2) ** 2
+        + math.cos(lat) * math.cos(target_lat) * math.sin((target_lon - lon) / 2) ** 2
+    )
+    return 6371 * 2 * math.asin(math.sqrt(min(1, haversine)))
+
+
+def directory_receiver(entry):
+    url = entry.get("url")
+    if not isinstance(url, str) or any(char.isspace() or ord(char) < 32 for char in url):
+        raise ValueError("invalid receiver URL")
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme != "http"
+        or parsed.path not in ("", "/")
+        or "?" in url or "#" in url
+    ):
+        raise ValueError("unsupported receiver URL")
+    selected = endpoint(parsed.netloc)
+    port = 80 if parsed.port is None else selected.port
+    name = entry.get("name")
+    name = display_text(name) if isinstance(name, str) else ""
+    return Receiver(name or selected.host, selected.host, port)
+
+
+def display_text(value):
+    return "".join(
+        " " if unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} else char
+        for char in value
+    ).strip()
+
+
+def public_receivers():
+    directory = fetch_json(DIRECTORY_URL, 4 * 1024 * 1024, "KiwiSDR directory")
+    if (
+        not isinstance(directory, dict)
+        or type(directory.get("schema")) is not int
+        or directory["schema"] != 1
+        or not isinstance(directory.get("receivers"), list)
+    ):
+        raise ValueError("unsupported KiwiSDR directory schema")
+
+    for entry in directory["receivers"]:
+        if not isinstance(entry, dict) or entry.get("offline") or entry.get("status") == "offline":
+            continue
+        ext_api = entry.get("ext_api")
+        gps = entry.get("gps")
+        if type(ext_api) is not int or ext_api <= 0 or not isinstance(gps, list) or len(gps) != 2:
+            continue
+        try:
+            target = coordinates(*gps)
+            selected = directory_receiver(entry)
+        except ValueError:
+            continue
+        yield selected, target, tuple(gps)
+
+
+def receiver_locations():
+    return {(selected.host.lower(), selected.port): degrees
+            for selected, _, degrees in public_receivers()}
+
+
+def nearby_rows():
+    location = fetch_json(IPINFO_URL, 64 * 1024, "IPinfo")
+    loc = location.get("loc") if isinstance(location, dict) else None
+    try:
+        if not isinstance(loc, str):
+            raise ValueError
+        origin = coordinates(*map(float, loc.split(",", 2)))
+    except (TypeError, ValueError):
+        raise ValueError("IPinfo did not provide valid coordinates") from None
+
+    ranked = [(distance_km(origin, target), selected)
+              for selected, target, _ in public_receivers()]
+    ranked.sort(key=lambda item: item[0])
+    for distance, selected in ranked[:25]:
+        yield f"{distance:.0f} km\t{selected.name}\t{selected.address}", selected
+
+
+def eibi_season(day):
+    # The ITU seasonal schedule changes on the last Sunday in March and October.
+    march = date(day.year, 3, 31)
+    october = date(day.year, 10, 31)
+    summer_start = march - timedelta(days=march.isoweekday() % 7)
+    winter_start = october - timedelta(days=october.isoweekday() % 7)
+    if day < summer_start:
+        return f"b{(day.year - 1) % 100:02d}"
+    return f"{'a' if day < winter_start else 'b'}{day.year % 100:02d}"
+
+
+@dataclass(frozen=True)
+class Broadcast:
+    name: str
+    tuning: tuple
+    site: str
+    minutes: tuple
+    days: str
+    partial: bool
+    dates: tuple
+
+
+def broadcast_rows(season=None):
+    if season is None:
+        season = eibi_season(datetime.now(timezone.utc).date())
+    payload = fetch_bytes(f"{EIBI_MIRROR}/sked-{season}.csv", 4 * 1024 * 1024, "EiBi schedule")
+    # EiBi distributes the CSV as a legacy Western European text file.
+    schedule = payload.decode("latin-1")
+    for row in csv.reader(io.StringIO(schedule, newline=""), delimiter=";"):
+        if len(row) < 11:
+            continue
+        frequency, hours, days, country, name, language, target, transmitter, code = (
+            display_text(field) for field in row[:9]
+        )
+        if (
+            not name or not language or language.startswith("-")
+            or code not in {"0", "1", "2", "3", "4", "5", "6"}
+            or not re.fullmatch(rf"{UTC_TIME}-(?:{UTC_TIME}|2400)", hours)
+        ):
+            continue
+        try:
+            frequency, mode = tuning(frequency, "am")
+        except ValueError:
+            continue
+        if not 2300 <= frequency <= 30000:
+            continue
+        window = f"{hours[:2]}:{hours[2:4]}–{hours[5:7]}:{hours[7:]} UTC"
+        details = " ".join(field for field in (country, language, target) if field)
+        times = tuple(int(value[:2]) * 60 + int(value[2:]) for value in hours.split("-"))
+        broadcast = Broadcast(name, (frequency, mode), site_key(country, transmitter),
+                              times, days, code == "6", tuple(field.strip() for field in row[9:11]))
+        label = f"{name}\t{frequency:g} kHz\t{window} {days or 'daily'}\t{details}"
+        if broadcast.site:
+            label += f" {broadcast.site}"
+        yield label, broadcast
+
+
+def load_schedule(season):
+    try:
+        schedule = [broadcast for _, broadcast in broadcast_rows(season)]
+    except csv.Error as error:
+        raise ValueError(f"invalid EiBi schedule: {error}") from None
+    if not schedule:
+        raise ValueError("no shortwave broadcasts found in the EiBi schedule")
+    return schedule
+
+
+def pick(kind):
+    if kind == "nearby":
+        choices = dict(nearby_rows())
+        empty = "no eligible public KiwiSDR receivers in the directory"
+    elif kind == "broadcast":
+        try:
+            choices = dict(broadcast_rows())
+        except csv.Error as error:
+            raise ValueError(f"invalid EiBi schedule: {error}") from None
+        empty = "no shortwave broadcasts found in the EiBi schedule"
+    else:
+        choices = dict(rows(kind))
+        empty = f"no {kind} configured"
+    if not choices:
+        raise ValueError(empty)
+    command = ["fzf", "--no-multi"]
+    if kind == "nearby":
+        command.append("--no-sort")
+    try:
+        result = subprocess.run(
+            command,
+            input="\n".join(choices) + "\n", stdout=subprocess.PIPE, text=True,
+            env={key: value for key, value in os.environ.items()
+                 if key not in {"FZF_DEFAULT_OPTS", "FZF_DEFAULT_OPTS_FILE"}},
+        )
+    except FileNotFoundError:
+        raise ValueError("install fzf to use receiver and station pickers") from None
+    if result.returncode in (1, 130, -2):
+        return None
+    if result.returncode:
+        raise ValueError(f"fzf exited with status {result.returncode}")
+    selected = choices.get(result.stdout.rstrip("\n"))
+    if selected is None:
+        raise ValueError("fzf returned an unknown selection")
+    return selected
+
+
+def check_status(selected, notify=report, *, required=False):
+    connection = http.client.HTTPConnection(selected.host, selected.port, timeout=2)
+    try:
+        connection.request("GET", "/status")
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError(f"HTTP {response.status}")
+        status = response.read(65536).decode("utf-8", errors="replace")
+        flags = []
+        for line in status.splitlines():
+            key, _, value = line.partition("=")
+            value = value.strip()
+            if key.rstrip() == "ext_api" and value.isascii() and value.isdecimal():
+                flags.append(value)
+        if not flags:
+            raise ValueError("status did not report ext_api")
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        message = f"{selected.address} status unavailable ({error})"
+        if required:
+            raise ValueError(message) from None
+        notify(f"{message}; trying once")
+        return
+    finally:
+        connection.close()
+    if any(not flag.strip("0") for flag in flags):
+        raise ValueError(f"{selected.address} has ext_api=0 (external API disabled)")
+
+
+def commands(selected, frequency, mode):
+    configured = os.environ.get("KIWI_RECORDER")
+    bundled = ROOT / "kiwiclient" / "kiwirecorder.py"
+    recorder = configured or (bundled if bundled.is_file() else shutil.which("kiwirecorder.py"))
+    if not recorder:
+        raise ValueError("install kiwirecorder.py or set KIWI_RECORDER")
+    recorder = Path(recorder).expanduser().resolve()
+    if not recorder.is_file():
+        raise ValueError(f"kiwirecorder.py not found at {recorder}")
+    if not shutil.which("aplay"):
+        raise ValueError("install aplay (ALSA utilities) to play audio")
+    record = [
+        sys.executable, str(recorder), "--nc", "--nc-wav",
+        "-s", selected.host, "-p", str(selected.port), "-f", str(frequency),
+        "-m", mode, "--socket-timeout", "5", "--connect-retries", "1",
+        "--busy-retries", "1",
+    ]
+    play = ["aplay", "-q"]
+    if device := os.environ.get("KIWI_ALSA_DEVICE"):
+        play += ["-D", device]
+    return record, play
+
+
+class Playback:
+    def __init__(self, record, play, *, notify=report, stderr=None):
+        self.notify = notify
+        self.children = {}
+        self.stopping = threading.Event()
+        self.finished = threading.Event()
+        self.result = 0
+        try:
+            recorder = subprocess.Popen(
+                record, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=stderr, start_new_session=True,
+            )
+            self.children["kiwirecorder.py"] = recorder
+            with recorder.stdout:
+                player = subprocess.Popen(
+                    play, stdin=recorder.stdout, stderr=stderr, start_new_session=True,
+                )
+                self.children["aplay"] = player
+            self.monitor = threading.Thread(target=self.watch)
+            self.monitor.start()
+        except BaseException:
+            self.reap()
+            raise
+
+    def reap(self):
+        for process in self.children.values():
+            if process.poll() is None:
+                process.terminate()
+        deadline = time.monotonic() + 0.5
+        for process in self.children.values():
+            try:
+                process.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+    def watch(self):
+        try:
+            while not self.stopping.wait(0.05):
+                exits = [(name, process.poll()) for name, process in self.children.items()]
+                if all(code is None for _, code in exits):
+                    continue
+                # Give the player a brief chance to report a truncated or missing WAV.
+                if exits == [("kiwirecorder.py", 0), ("aplay", None)]:
+                    try:
+                        exits[1] = ("aplay", self.children["aplay"].wait(timeout=0.2))
+                    except subprocess.TimeoutExpired:
+                        pass
+                failures = [(name, code) for name, code in exits if code not in (None, 0)]
+                if failures and not self.stopping.is_set():
+                    self.result = 1
+                    for name, code in failures:
+                        self.notify(f"{name} exited with status {code}")
+                break
+        finally:
+            try:
+                self.reap()
+            finally:
+                self.finished.set()
+
+    def stop(self):
+        self.stopping.set()
+        self.wait()
+
+    def wait(self):
+        self.finished.wait()
+        return self.result
+
+
+class RadioSession:
+    def __init__(self, notify=report, stderr=None):
+        self.selected = None
+        self.frequency = None
+        self.mode = "am"
+        self.playback = None
+        self.notify = notify
+        self.stderr = stderr
+
+    @property
+    def dial(self):
+        if self.frequency is None:
+            return "untuned"
+        return f"{self.frequency:g} kHz {self.mode.upper()}"
+
+    def tune(self, selected, frequency, mode, *, require_status=False):
+        if selected is not None:
+            if frequency is None:
+                check_status(selected, self.notify, required=require_status)
+            else:
+                pipeline = commands(selected, frequency, mode)
+                check_status(selected, self.notify, required=require_status)
+                self.stop()
+                if self.stderr is not None:
+                    self.stderr.seek(0)
+                    self.stderr.truncate()
+                self.playback = Playback(*pipeline, notify=self.notify, stderr=self.stderr)
+        self.selected, self.frequency, self.mode = selected, frequency, mode
+
+    def stop(self):
+        if self.playback:
+            self.playback.stop()
+            self.playback = None
+
+
+def manual_tuning(args, mode):
+    if not 1 <= len(args) <= 2:
+        raise ValueError("enter a frequency in kHz and an optional mode")
+    return tuning(args[0], args[1] if len(args) == 2 else mode)
+
+
+def interactive():
+    radio = RadioSession()
+    print("Commands: receiver, nearby, station, broadcast, tune <kHz> [mode], stop, quit")
+    try:
+        while True:
+            label = radio.selected.name if radio.selected else "no receiver"
+            words = input(f"kiwi [{label} | {radio.dial}]> ").split()
+            if not words:
+                continue
+            action, *args = words
+            try:
+                if action == "quit" and not args:
+                    break
+                if action == "stop" and not args:
+                    radio.stop()
+                elif action in ("receiver", "nearby") and not args:
+                    kind = "receivers" if action == "receiver" else "nearby"
+                    selected = pick(kind)
+                    if selected is not None:
+                        radio.tune(selected, radio.frequency, radio.mode, require_status=kind == "nearby")
+                elif action in ("station", "broadcast") and not args:
+                    station = pick("stations" if action == "station" else "broadcast")
+                    if station is not None:
+                        radio.tune(radio.selected, *(station.tuning if action == "broadcast" else station))
+                elif action == "tune":
+                    radio.tune(radio.selected, *manual_tuning(args, radio.mode))
+                else:
+                    raise ValueError("use receiver, nearby, station, broadcast, tune <kHz> [mode], stop, or quit")
+            except (OSError, ValueError) as error:
+                report(error)
+    except EOFError:
+        print()
+    finally:
+        radio.stop()
+    return 0
+
+
+TUNING_KEYS = {ord("h"): -1, ord("l"): 1, ord("j"): -5, ord("k"): 5}
+
+
+def screen_line(screen, row, text):
+    height, width = screen.getmaxyx()
+    if row < height and width > 1:
+        # Keep the final column clear so curses never writes to the bottom-right cell.
+        screen.addnstr(row, 0, text, width - 1)
+
+
+def screen_picker(screen, kind):
+    curses.def_prog_mode()
+    curses.endwin()
+    try:
+        return pick(kind)
+    finally:
+        curses.reset_prog_mode()
+        screen.clearok(True)
+
+
+def screen_tuning(screen, mode):
+    screen.erase()
+    screen_line(screen, 0, "Frequency in kHz and optional mode (example: 9955 am)")
+    height, width = screen.getmaxyx()
+    if height < 2 or width < 3:
+        raise ValueError("enlarge the terminal to enter a frequency")
+    screen.move(1, 0)
+    screen.timeout(-1)
+    curses.echo()
+    try:
+        entry = screen.getstr(min(width - 1, 64)).decode()
+    finally:
+        curses.noecho()
+        screen.timeout(100)
+    if entry.strip():
+        return manual_tuning(entry.split(), mode)
+    return None
+
+
+def draw_map(screen, world, dimensions, selected, broadcast, now, season):
+    size = map_size(*dimensions)
+    if size is None:
+        screen_line(screen, 7, "Resize to 60 columns × 17 rows for the world map")
+        return
+    locations = world.data.get("Receivers", {})
+    receiver_point = locations.get((selected.host.lower(), selected.port)) if selected else None
+    transmitter_point = world.sites.get(broadcast.site) if broadcast else None
+    status = list(world.status(season))
+    if selected and receiver_point is None:
+        status.append("R location unknown")
+    if broadcast and transmitter_point is None:
+        status.append("T location unknown")
+    if broadcast:
+        status.insert(0, f"T {broadcast.name}")
+    legend = "r Kiwi  t Scheduled on air  + Both  R/T Selected  * Both selected"
+    screen_line(screen, 2, "  ".join([now.strftime("%H:%M UTC"), *status]))
+    screen_line(screen, 7, legend)
+    for row, line in enumerate(render(world.land, *size, locations.values(),
+                                      world.on_air(now, season), receiver_point, transmitter_point), 8):
+        screen_line(screen, row, line)
+
+
+def radio_screen(screen, radio, start_receiver, start_tuning, messages, world=None):
+    screen.timeout(100)
+    broadcast = None
+    if world is not None:
+        world.refresh(eibi_season(datetime.now(timezone.utc).date()), all_layers=True)
+    try:
+        radio.tune(start_receiver, *start_tuning)
+    except (OSError, ValueError) as error:
+        messages.append(str(error))
+    visible_state = None
+    while True:
+        playback = radio.playback
+        playing = playback is not None and not playback.finished.is_set()
+        if playback and not playing:
+            if playback.result:
+                radio.stderr.seek(0, os.SEEK_END)
+                radio.stderr.seek(max(0, radio.stderr.tell() - 4096))
+                details = radio.stderr.read().decode(errors="replace").strip().splitlines()
+                if details:
+                    messages.append(details[-1])
+            radio.stop()
+
+        label = radio.selected.name if radio.selected else "No receiver selected"
+        message = messages[-1] if messages else ""
+        dimensions = screen.getmaxyx()
+        map_state = None
+        if world is not None:
+            now = datetime.now(timezone.utc)
+            season = eibi_season(now.date())
+            world.update(season)
+            map_state = (now.replace(second=0, microsecond=0), tuple(world.pending),
+                         tuple(world.errors), tuple(map(id, world.data.values())),
+                         radio.selected, broadcast)
+        state = label, radio.dial, playing, message, dimensions, map_state
+        if state != visible_state:
+            screen.erase()
+            screen_line(screen, 0, label)
+            screen_line(screen, 1, f"{radio.dial}  {'Playing' if playing else 'Stopped'}")
+            screen_line(screen, 3, "h/l ±1 kHz   j/k ±5 kHz   t Enter frequency")
+            screen_line(screen, 4, "r Receiver   n Nearby   s Station   b Broadcast")
+            screen_line(screen, 5, "x Stop   m Refresh map   q Quit")
+            screen_line(screen, 6, message)
+            if world is not None:
+                draw_map(screen, world, dimensions, radio.selected, broadcast, now, season)
+            screen.refresh()
+            visible_state = state
+
+        key = screen.getch()
+        if key == ord("q"):
+            return
+        try:
+            if key in TUNING_KEYS:
+                if radio.frequency is None:
+                    raise ValueError("Set a starting frequency with t or s")
+                target = radio.frequency + TUNING_KEYS[key]
+                radio.tune(radio.selected, *tuning(str(target), radio.mode))
+                broadcast = None
+            elif key == ord("t"):
+                target = screen_tuning(screen, radio.mode)
+                visible_state = None
+                if target is not None:
+                    radio.tune(radio.selected, *target)
+                    broadcast = None
+            elif key in (ord("r"), ord("n")):
+                kind = "nearby" if key == ord("n") else "receivers"
+                selected = screen_picker(screen, kind)
+                visible_state = None
+                if selected is not None:
+                    radio.tune(selected, radio.frequency, radio.mode, require_status=kind == "nearby")
+            elif key in (ord("s"), ord("b")):
+                target = screen_picker(screen, "stations" if key == ord("s") else "broadcast")
+                visible_state = None
+                if target is not None:
+                    if key == ord("b"):
+                        radio.tune(radio.selected, *target.tuning)
+                        broadcast = target
+                    else:
+                        radio.tune(radio.selected, *target)
+                        broadcast = None
+            elif key == ord("m") and world is not None:
+                world.refresh(season, all_layers=True)
+            elif key == ord("x"):
+                radio.stop()
+            elif key == curses.KEY_RESIZE:
+                visible_state = None
+        except (OSError, ValueError, curses.error) as error:
+            messages.append(str(error))
+            visible_state = None
+
+
+def fullscreen(selected, start_tuning):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise ValueError("kiwi ui requires an interactive terminal")
+
+    messages = deque(maxlen=1)
+    with tempfile.TemporaryFile() as stderr:
+        radio = RadioSession(messages.append, stderr)
+        try:
+            curses.wrapper(radio_screen, radio, selected, start_tuning, messages,
+                           WorldMap(receiver_locations, load_schedule))
+        except curses.error as error:
+            raise ValueError(f"could not initialize the terminal: {error}") from error
+        finally:
+            radio.stop()
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="action")
+    listen = actions.add_parser("listen", help="play a receiver in the foreground")
+    listen.add_argument("--receiver", required=True, metavar="HOST[:PORT]")
+    listen.add_argument("--freq", required=True, metavar="KHZ")
+    listen.add_argument("--mode", default="am", metavar="MODE")
+    ui = actions.add_parser("ui", help="open the fullscreen radio")
+    ui.add_argument("--receiver", metavar="HOST[:PORT]")
+    ui.add_argument("--freq", metavar="KHZ")
+    ui.add_argument("--mode", default="am", type=str.lower, choices=MODES)
+    actions.add_parser("receivers", help="print receiver TSV rows")
+    actions.add_parser("stations", help="print station TSV rows")
+    args = parser.parse_args()
+    try:
+        if args.action == "listen":
+            selected = endpoint(args.receiver)
+            pipeline = commands(selected, *tuning(args.freq, args.mode))
+            check_status(selected)
+            playback = Playback(*pipeline)
+            try:
+                return playback.wait()
+            finally:
+                playback.stop()
+        if args.action == "ui":
+            selected = endpoint(args.receiver) if args.receiver is not None else None
+            start_tuning = (None, args.mode) if args.freq is None else tuning(args.freq, args.mode)
+            return fullscreen(selected, start_tuning)
+        if args.action in ("receivers", "stations"):
+            for line, _ in list(rows(args.action)):
+                print(line)
+            return 0
+        return interactive()
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+        return 130
+    except BrokenPipeError:
+        # Avoid a second flush error when a downstream command closes stdout.
+        sys.stdout = open(os.devnull, "w")
+        return 0
+    except (OSError, ValueError) as error:
+        report(error)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

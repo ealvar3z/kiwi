@@ -46,12 +46,17 @@ class KiwiWorker(threading.Thread):
 
         # reader thread
         #logging.debug('reader PID=%d' % threading.get_native_id())
+        single_attempt = getattr(self._options, 'netcat', False) and self._options.connect_retries == 1
         while self._do_run():
             try:
                 self._recorder.connect(self._options.server_host, self._options.server_port)
                 q_stream.put(self._recorder._stream)    # pass stream to writer thread
 
             except Exception as e:
+                if single_attempt:
+                    logging.error("Failed to connect: %s", e)
+                    self._options.status = 1
+                    break
                 logging.warn("Failed to connect, sleeping and reconnecting error='%s'" %e)
                 if self._options.is_kiwi_tdoa:
                     self._options.status = 1
@@ -73,6 +78,10 @@ class KiwiWorker(threading.Thread):
                 #logging.debug('reader STOP')
 
             except KiwiServerTerminatedConnection as e:
+                if single_attempt:
+                    logging.error("%s", e)
+                    self._options.status = 1
+                    break
                 if self._options.no_api:
                     msg = ''
                 else:
@@ -86,6 +95,10 @@ class KiwiWorker(threading.Thread):
                 continue
 
             except KiwiTooBusyError:
+                if single_attempt:
+                    logging.error("Receiver is too busy")
+                    self._options.status = 2
+                    break
                 if self._options.is_kiwi_tdoa:
                     self._options.status = 2
                     break
@@ -99,6 +112,10 @@ class KiwiWorker(threading.Thread):
                 continue
 
             except KiwiRedirectError as e:
+                if single_attempt:
+                    logging.error("Receiver redirected the connection to %s", e)
+                    self._options.status = 2
+                    break
                 prev = self._options.server_host +':'+ str(self._options.server_port)
                 # http://host:port
                 #        ^^^^ ^^^^
@@ -116,7 +133,7 @@ class KiwiWorker(threading.Thread):
                 break
 
             except Exception as e:
-                if self._options.is_kiwi_tdoa:
+                if self._options.is_kiwi_tdoa or single_attempt:
                     self._options.status = 1
                 print_exc()
                 break
