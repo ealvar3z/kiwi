@@ -1,12 +1,9 @@
 """End-to-end tests for the kiwi controller using local fixtures."""
 
-from collections import deque
-from datetime import date, datetime, timezone
 import http.server
 import io
 import json
 import os
-from pathlib import Path
 import pty
 import runpy
 import signal
@@ -16,13 +13,25 @@ import tempfile
 import threading
 import time
 import unittest
+from collections import deque
+from datetime import date, datetime, timezone
+from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 
-from radio_map import WorldMap, map_size, matches_day, project, render, scheduled_now, site_key
-
+from radio_map import (
+    WorldMap,
+    map_size,
+    matches_day,
+    project,
+    render,
+    scheduled_now,
+    site_key,
+)
 
 KIWI = Path(__file__).with_name("kiwi")
-STUB = f"#!{sys.executable}\n" + """
+STUB = (
+    f"#!{sys.executable}\n"
+    + """
 import os
 from pathlib import Path
 import sys
@@ -44,6 +53,7 @@ elif kind == "aplay" and os.environ.get("EOF"):
 else:
     time.sleep(30)
 """
+)
 
 
 class Status(http.server.BaseHTTPRequestHandler):
@@ -73,17 +83,35 @@ class EndpointTest(unittest.TestCase):
 
     def test_rejects_invalid_authorities(self):
         for value in (
-            "", "host:", "host:0", "host:65536", "host:+80", "host:８０",
-            "http://host", "host/path", "host?", "host#", "user@host", "ho\tst",
-            "::1", "[::1", "[::1]suffix:80", "prefix[::1]", "[127.0.0.1]",
+            "",
+            "host:",
+            "host:0",
+            "host:65536",
+            "host:+80",
+            "host:８０",
+            "http://host",
+            "host/path",
+            "host?",
+            "host#",
+            "user@host",
+            "ho\tst",
+            "::1",
+            "[::1",
+            "[::1]suffix:80",
+            "prefix[::1]",
+            "[127.0.0.1]",
         ):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 self.parse(value)
 
 
 def directory_entry(name="Nearby", url="http://near.example:8073", gps=None, **fields):
-    return dict(name=name, url=url, gps=[0, 0] if gps is None else gps,
-                **{"ext_api": 2, "offline": False, **fields})
+    return dict(
+        name=name,
+        url=url,
+        gps=[0, 0] if gps is None else gps,
+        **{"ext_api": 2, "offline": False, **fields},
+    )
 
 
 def fixture_open(entries, location=None, schema=1):
@@ -91,7 +119,9 @@ def fixture_open(entries, location=None, schema=1):
         "https://ipinfo.io/json": {"loc": "0,179"} if location is None else location,
         "https://cdn.aethersdr.com/kiwi.json": {"schema": schema, "receivers": entries},
     }
-    return lambda request, timeout: io.BytesIO(json.dumps(payloads[request.full_url]).encode())
+    return lambda request, timeout: io.BytesIO(
+        json.dumps(payloads[request.full_url]).encode()
+    )
 
 
 class NearbyTest(unittest.TestCase):
@@ -108,32 +138,54 @@ class NearbyTest(unittest.TestCase):
             directory_entry("Disabled", ext_api=0),
             directory_entry("Invalid API", ext_api=True),
         ]
-        entries.extend(directory_entry(gps=gps) for gps in (
-            [91, 0], [0, -181], [float("nan"), 0], [False, 0], ["0", 0], [0],
-        ))
-        entries.extend(directory_entry(url=url) for url in (
-            "https://example.org", "http://", "http://user@example.org",
-            "http://example.org:65536", "http://example.org/path",
-            "http://example.org?", "http://exa\tmple.org", "http://[::1]suffix",
-        ))
+        entries.extend(
+            directory_entry(gps=gps)
+            for gps in (
+                [91, 0],
+                [0, -181],
+                [float("nan"), 0],
+                [False, 0],
+                ["0", 0],
+                [0],
+            )
+        )
+        entries.extend(
+            directory_entry(url=url)
+            for url in (
+                "https://example.org",
+                "http://",
+                "http://user@example.org",
+                "http://example.org:65536",
+                "http://example.org/path",
+                "http://example.org?",
+                "http://exa\tmple.org",
+                "http://[::1]suffix",
+            )
+        )
         with patch.dict(self.kiwi, urlopen=fixture_open(entries)):
             choices = list(self.kiwi["nearby_rows"]())
-        self.assertEqual([label for label, _ in choices], [
-            "0 km\tNearest\tclosest.example:80",
-            "111 km\tNear   receiver\t[::1]:80",
-            "1001 km\tFar\tnear.example:8073",
-        ])
+        self.assertEqual(
+            [label for label, _ in choices],
+            [
+                "0 km\tNearest\tclosest.example:80",
+                "111 km\tNear   receiver\t[::1]:80",
+                "1001 km\tFar\tnear.example:8073",
+            ],
+        )
 
     def test_picker_limits_choices_and_keeps_distance_order(self):
         entries = [directory_entry(str(i), gps=[i, 179]) for i in reversed(range(30))]
         picker = MagicMock(return_value=subprocess.CompletedProcess([], 130, ""))
-        with patch.dict(self.kiwi, urlopen=fixture_open(entries)), patch(
-            "subprocess.run", picker
+        with (
+            patch.dict(self.kiwi, urlopen=fixture_open(entries)),
+            patch("subprocess.run", picker),
         ):
             self.assertIsNone(self.kiwi["pick"]("nearby"))
         self.assertEqual(picker.call_args.args[0], ["fzf", "--no-multi", "--no-sort"])
         labels = picker.call_args.kwargs["input"].splitlines()
-        self.assertEqual([label.split("\t")[1] for label in labels], list(map(str, range(25))))
+        self.assertEqual(
+            [label.split("\t")[1] for label in labels], list(map(str, range(25)))
+        )
 
     def test_missing_location_unsupported_schema_and_empty_results(self):
         for fixture, error in (
@@ -157,6 +209,7 @@ class NearbyTest(unittest.TestCase):
                 (io.BytesIO(b" " * (size + 1)), "response too large"),
                 (io.BytesIO(b"{"), "lookup failed"),
             ):
+
                 def open_url(request, timeout):
                     self.assertEqual(timeout, 5)
                     self.assertEqual(request.get_header("User-agent"), "kiwi-tui")
@@ -166,8 +219,9 @@ class NearbyTest(unittest.TestCase):
                         raise result
                     return result
 
-                with self.subTest(service=service, error=error), patch.dict(
-                    self.kiwi, urlopen=open_url
+                with (
+                    self.subTest(service=service, error=error),
+                    patch.dict(self.kiwi, urlopen=open_url),
                 ):
                     with self.assertRaisesRegex(ValueError, f"{service}.*{error}"):
                         self.kiwi["pick"]("nearby")
@@ -201,20 +255,26 @@ class BroadcastTest(unittest.TestCase):
 
     def test_picker_parses_eibi_and_returns_tuning(self):
         open_url = MagicMock(return_value=io.BytesIO(self.schedule))
-        picker = MagicMock(side_effect=lambda command, **kwargs: subprocess.CompletedProcess(
-            command, 0, kwargs["input"].splitlines()[0] + "\n"
-        ))
-        with patch.dict(self.kiwi, urlopen=open_url, eibi_season=lambda _: "b26"), patch(
-            "subprocess.run", picker
+        picker = MagicMock(
+            side_effect=lambda command, **kwargs: subprocess.CompletedProcess(
+                command, 0, kwargs["input"].splitlines()[0] + "\n"
+            )
+        )
+        with (
+            patch.dict(self.kiwi, urlopen=open_url, eibi_season=lambda _: "b26"),
+            patch("subprocess.run", picker),
         ):
             self.assertEqual(self.kiwi["pick"]("broadcast").tuning, (9955.0, "am"))
-        request, = open_url.call_args.args
+        (request,) = open_url.call_args.args
         self.assertTrue(request.full_url.endswith("/sked-b26.csv"))
         self.assertEqual(open_url.call_args.kwargs["timeout"], 5)
-        self.assertEqual(picker.call_args.kwargs["input"].splitlines(), [
-            "WRMI Radio Miami Int.\t9955 kHz\t23:00–24:00 UTC daily\tUSA E Car USA-o",
-            "Radio Test  café\t6000.5 kHz\t18:00–18:30 UTC Mo-Fr\tF F Eu F",
-        ])
+        self.assertEqual(
+            picker.call_args.kwargs["input"].splitlines(),
+            [
+                "WRMI Radio Miami Int.\t9955 kHz\t23:00–24:00 UTC daily\tUSA E Car USA-o",
+                "Radio Test  café\t6000.5 kHz\t18:00–18:30 UTC Mo-Fr\tF F Eu F",
+            ],
+        )
 
     def test_broadcast_entry_points_keep_receiver_and_tune_only_on_selection(self):
         for fullscreen in (False, True):
@@ -223,27 +283,49 @@ class BroadcastTest(unittest.TestCase):
                 radio.playback = None
                 receiver = self.kiwi["endpoint"]("example.org")
                 radio.selected, radio.dial = receiver, "5000 kHz USB"
-                picker = MagicMock(side_effect=[ValueError("schedule unavailable"), None, self.kiwi["Broadcast"](
-                    "WRMI", (9955, "am"), "USA-o", (1380, 1440), "", False, ("", "")
-                )])
+                picker = MagicMock(
+                    side_effect=[
+                        ValueError("schedule unavailable"),
+                        None,
+                        self.kiwi["Broadcast"](
+                            "WRMI",
+                            (9955, "am"),
+                            "USA-o",
+                            (1380, 1440),
+                            "",
+                            False,
+                            ("", ""),
+                        ),
+                    ]
+                )
                 messages = deque()
                 with patch.dict(self.kiwi, pick=picker, RadioSession=lambda: radio):
                     if fullscreen:
                         screen = MagicMock()
                         screen.getmaxyx.return_value = (24, 80)
                         screen.getch.side_effect = list(map(ord, "bbbq"))
-                        with patch("curses.def_prog_mode"), patch("curses.endwin"), patch(
-                            "curses.reset_prog_mode"
+                        with (
+                            patch("curses.def_prog_mode"),
+                            patch("curses.endwin"),
+                            patch("curses.reset_prog_mode"),
                         ):
-                            self.kiwi["radio_screen"](screen, radio, receiver, (5000, "usb"), messages)
+                            self.kiwi["radio_screen"](
+                                screen, radio, receiver, (5000, "usb"), messages
+                            )
                         self.assertIn("schedule unavailable", messages)
                         self.assertEqual(
-                            radio.tune.call_args_list, [call(receiver, 5000, "usb"), call(receiver, 9955, "am")]
+                            radio.tune.call_args_list,
+                            [call(receiver, 5000, "usb"), call(receiver, 9955, "am")],
                         )
                     else:
-                        with patch("builtins.input", side_effect=["broadcast"] * 3 + ["quit"]), patch(
-                            "sys.stderr", new_callable=io.StringIO
-                        ) as stderr, patch("sys.stdout", new_callable=io.StringIO):
+                        with (
+                            patch(
+                                "builtins.input",
+                                side_effect=["broadcast"] * 3 + ["quit"],
+                            ),
+                            patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                            patch("sys.stdout", new_callable=io.StringIO),
+                        ):
                             self.kiwi["interactive"]()
                         self.assertIn("schedule unavailable", stderr.getvalue())
                         radio.tune.assert_called_once_with(receiver, 9955, "am")
@@ -260,7 +342,9 @@ class WorldMapTest(unittest.TestCase):
         self.assertEqual(project((-90, 180), 8, 4), (3, 7))
         point = (0, 0)
         land = ["...."]
-        self.assertEqual(render(land, 4, 1, [point], [point, (1, 1)], None, None), ["..+."])
+        self.assertEqual(
+            render(land, 4, 1, [point], [point, (1, 1)], None, None), ["..+."]
+        )
         self.assertEqual(render(land, 4, 1, [], [], point, point), ["..*."])
 
     def test_site_codes_and_unknowns(self):
@@ -272,13 +356,23 @@ class WorldMapTest(unittest.TestCase):
 
     def test_utc_schedule_boundaries_and_year_rollover(self):
         broadcast_type = runpy.run_path(str(KIWI))["Broadcast"]
-        overnight = broadcast_type("Test", (9955, "am"), "USA-o",
-                                   (1380, 60), "Th", True, ("3112", "0101"))
+        overnight = broadcast_type(
+            "Test", (9955, "am"), "USA-o", (1380, 60), "Th", True, ("3112", "0101")
+        )
         for day, hour, minute, expected in (
-            (31, 22, 59, False), (31, 23, 0, True), (1, 0, 59, True), (1, 1, 0, False),
+            (31, 22, 59, False),
+            (31, 23, 0, True),
+            (1, 0, 59, True),
+            (1, 1, 0, False),
         ):
-            now = datetime(2026 if day == 31 else 2027, 12 if day == 31 else 1,
-                           day, hour, minute, tzinfo=timezone.utc)
+            now = datetime(
+                2026 if day == 31 else 2027,
+                12 if day == 31 else 1,
+                day,
+                hour,
+                minute,
+                tzinfo=timezone.utc,
+            )
             self.assertEqual(scheduled_now(overnight, now), expected)
         for rule in ("", "7", "SaSu", "Fr-Mo", "5.Su", "Last7", "29Nov"):
             self.assertTrue(matches_day(rule, date(2026, 11, 29)), rule)
@@ -312,7 +406,9 @@ class KiwiTest(unittest.TestCase):
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Status)
         self.server.status_code = 200
         self.server.status_body = b"ext_api=8\n"
-        worker = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01})
+        worker = threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.01}
+        )
         worker.start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(worker.join)
@@ -320,7 +416,9 @@ class KiwiTest(unittest.TestCase):
         port = self.server.server_port
         self.port = port
         self.address = f"127.0.0.1:{port}"
-        (self.config / "receivers.tsv").write_text(f"# comment\n\nTest receiver\t127.0.0.1\t{port}\n")
+        (self.config / "receivers.tsv").write_text(
+            f"# comment\n\nTest receiver\t127.0.0.1\t{port}\n"
+        )
         (self.config / "stations.tsv").write_text("Test station\t5010.5\tUSB\n")
         for name in ("recorder.py", "aplay", "fzf"):
             path = self.root / name
@@ -328,15 +426,25 @@ class KiwiTest(unittest.TestCase):
             path.chmod(0o755)
         self.log = self.root / "events"
         self.cancel = self.root / "cancel"
-        self.env = dict(os.environ, PATH=str(self.root), XDG_CONFIG_HOME=str(self.root),
-                        KIWI_RECORDER=str(self.root / "recorder.py"), KIWI_ALSA_DEVICE="null",
-                        EVENTS=str(self.log), CANCEL=str(self.cancel))
+        self.env = dict(
+            os.environ,
+            PATH=str(self.root),
+            XDG_CONFIG_HOME=str(self.root),
+            KIWI_RECORDER=str(self.root / "recorder.py"),
+            KIWI_ALSA_DEVICE="null",
+            EVENTS=str(self.log),
+            CANCEL=str(self.cancel),
+        )
 
     def start(self, *args, **env):
         # Use an absolute interpreter so the isolated PATH has only the stub tools.
         process = subprocess.Popen(
-            [sys.executable, KIWI, *args], env=dict(self.env, **env),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            [sys.executable, KIWI, *args],
+            env=dict(self.env, **env),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
         )
         self.addCleanup(self.close, process)
         return process
@@ -367,9 +475,14 @@ class KiwiTest(unittest.TestCase):
 
     def test_lists_and_invalid_tsv(self):
         process = self.start("stations")
-        self.assertEqual(process.communicate(timeout=4)[0], "Test station\t5010.5\tUSB\n")
+        self.assertEqual(
+            process.communicate(timeout=4)[0], "Test station\t5010.5\tUSB\n"
+        )
         process = self.start("receivers")
-        self.assertEqual(process.communicate(timeout=4)[0], f"Test receiver\t127.0.0.1\t{self.port}\n")
+        self.assertEqual(
+            process.communicate(timeout=4)[0],
+            f"Test receiver\t127.0.0.1\t{self.port}\n",
+        )
         (self.config / "stations.tsv").write_text("Test\tnan\tam\n")
         process = self.start("stations")
         out, err = process.communicate(timeout=4)
@@ -381,8 +494,12 @@ class KiwiTest(unittest.TestCase):
         (self.root / "fzf").unlink()
         process = self.listen()
         events = self.events(2)
-        self.assertIn("-m am", " ".join(next(line for line in events if line[0] == "recorder.py")))
-        self.assertIn("-D null", " ".join(next(line for line in events if line[0] == "aplay")))
+        self.assertIn(
+            "-m am", " ".join(next(line for line in events if line[0] == "recorder.py"))
+        )
+        self.assertIn(
+            "-D null", " ".join(next(line for line in events if line[0] == "aplay"))
+        )
         process.send_signal(signal.SIGINT)
         process.communicate(timeout=4)
         self.assertEqual(process.returncode, 130)
@@ -393,8 +510,18 @@ class KiwiTest(unittest.TestCase):
         self.addCleanup(os.close, master)
         try:
             process = subprocess.Popen(
-                [sys.executable, KIWI, "ui", "--receiver", self.address, "--freq", "9950"],
-                stdin=slave, stdout=slave, stderr=slave,
+                [
+                    sys.executable,
+                    KIWI,
+                    "ui",
+                    "--receiver",
+                    self.address,
+                    "--freq",
+                    "9950",
+                ],
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
                 env=dict(self.env, TERM="xterm", LINES="24", COLUMNS="80"),
             )
         finally:
@@ -412,7 +539,9 @@ class KiwiTest(unittest.TestCase):
         os.write(master, b"t10000 usb\n")
         manual = self.events(8)
         self.assert_reaped(fine)
-        self.assertTrue(any("-f 10000.0 -m usb" in " ".join(line) for line in manual[6:]))
+        self.assertTrue(
+            any("-f 10000.0 -m usb" in " ".join(line) for line in manual[6:])
+        )
         os.write(master, b"q")
         self.assertEqual(process.wait(timeout=4), 0)
         self.assert_reaped(manual)
@@ -475,8 +604,12 @@ class KiwiTest(unittest.TestCase):
                 self.assertEqual(status.call_count, 1)
                 return subprocess.CompletedProcess(command, 130, "")
             self.assertEqual(status.call_count, attempts - 1)
-            self.server.status_body = b"ext_api=0\n" if attempts == 2 else b"ext_api=2\n"
-            return subprocess.CompletedProcess(command, 0, kwargs["input"].splitlines()[0] + "\n")
+            self.server.status_body = (
+                b"ext_api=0\n" if attempts == 2 else b"ext_api=2\n"
+            )
+            return subprocess.CompletedProcess(
+                command, 0, kwargs["input"].splitlines()[0] + "\n"
+            )
 
         def open_url(request, timeout):
             if attempts == 1 and open_url.fail_once:
@@ -486,37 +619,53 @@ class KiwiTest(unittest.TestCase):
 
         open_url.fail_once = True
         self.server.status_body = b"ext_api=2\n"
-        with patch.dict(kiwi, RadioSession=lambda: radio, Playback=MagicMock(
-            side_effect=[playback, replacement]
-        ), check_status=status, urlopen=open_url), patch.dict(
-            os.environ, self.env
-        ), patch("subprocess.run", side_effect=pick_result):
+        with (
+            patch.dict(
+                kiwi,
+                RadioSession=lambda: radio,
+                Playback=MagicMock(side_effect=[playback, replacement]),
+                check_status=status,
+                urlopen=open_url,
+            ),
+            patch.dict(os.environ, self.env),
+            patch("subprocess.run", side_effect=pick_result),
+        ):
             if fullscreen:
                 screen = MagicMock()
                 screen.getmaxyx.return_value = (24, 80)
                 screen.getch.side_effect = list(map(ord, "nnnnq"))
-                with patch("curses.def_prog_mode"), patch("curses.endwin"), patch(
-                    "curses.reset_prog_mode"
+                with (
+                    patch("curses.def_prog_mode"),
+                    patch("curses.endwin"),
+                    patch("curses.reset_prog_mode"),
                 ):
-                    kiwi["radio_screen"](screen, radio, original, (5010.5, "usb"), messages)
+                    kiwi["radio_screen"](
+                        screen, radio, original, (5010.5, "usb"), messages
+                    )
                 output = "\n".join(messages)
             else:
                 radio.tune(original, 5010.5, "usb")
-                with patch("builtins.input", side_effect=["nearby"] * 4 + ["quit"]), patch(
-                    "sys.stderr", new_callable=io.StringIO
-                ) as stderr:
+                with (
+                    patch("builtins.input", side_effect=["nearby"] * 4 + ["quit"]),
+                    patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                ):
                     kiwi["interactive"]()
                 output = stderr.getvalue()
             calls = kiwi["Playback"].call_args_list
         self.assertEqual(attempts, 3)
         self.assertIn("fixture timeout", output)
         self.assertIn("external API disabled", output)
-        self.assertEqual(status.call_args_list, [
-            call(original, radio.notify, required=False),
-            call(chosen, radio.notify, required=True),
-            call(chosen, radio.notify, required=True),
-        ])
-        self.assertEqual((radio.selected, radio.frequency, radio.mode), (chosen, 5010.5, "usb"))
+        self.assertEqual(
+            status.call_args_list,
+            [
+                call(original, radio.notify, required=False),
+                call(chosen, radio.notify, required=True),
+                call(chosen, radio.notify, required=True),
+            ],
+        )
+        self.assertEqual(
+            (radio.selected, radio.frequency, radio.mode), (chosen, 5010.5, "usb")
+        )
         self.assertIn("-f 5010.5 -m usb", " ".join(calls[-1].args[0]))
         playback.stop.assert_called_once()
         self.assertEqual(config.read_bytes(), saved)
@@ -527,8 +676,12 @@ class KiwiTest(unittest.TestCase):
         process.stdin.flush()
         events = self.events(3)
         deadline = time.monotonic() + 3
-        while Path(f"/proc/{next(line[1] for line in events if line[0] == 'recorder.py')}").exists():
-            self.assertLess(time.monotonic(), deadline, "recorder survived player failure")
+        while Path(
+            f"/proc/{next(line[1] for line in events if line[0] == 'recorder.py')}"
+        ).exists():
+            self.assertLess(
+                time.monotonic(), deadline, "recorder survived player failure"
+            )
             time.sleep(0.01)
         out, err = process.communicate("quit\n", timeout=4)
         self.assertIn("kiwi [Test receiver | 5000 kHz AM]", out)

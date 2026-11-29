@@ -1,15 +1,14 @@
 """Schedule matching, background data loading, and the terminal world map."""
 
 import calendar
+import re
 from datetime import timedelta
 from pathlib import Path
 from queue import Empty, SimpleQueue
-import re
 from threading import Thread
 
-
 DATA = Path(__file__).with_name("map_data")
-MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 WEEKDAYS = ("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")
 
 
@@ -43,7 +42,9 @@ def matches_day(rule, day):
             day.day + 7 > calendar.monthrange(day.year, day.month)[1]
         )
     match = re.fullmatch(r"(\d{1,2})([A-Z][a-z]{2})", rule)
-    return bool(match and match[2] == MONTHS[day.month - 1] and int(match[1]) == day.day)
+    return bool(
+        match and match[2] == MONTHS[day.month - 1] and int(match[1]) == day.day
+    )
 
 
 def month_day(value):
@@ -68,7 +69,9 @@ def scheduled_now(broadcast, now):
         if first is None or last is None:
             return False
         today = day.month, day.day
-        if not (first <= today <= last if first <= last else today >= first or today <= last):
+        if not (
+            first <= today <= last if first <= last else today >= first or today <= last
+        ):
             return False
     return matches_day(broadcast.days, day)
 
@@ -87,10 +90,16 @@ def map_size(rows, columns):
     return height * 4, height
 
 
-def render(land, width, height, receivers, transmitters, selected_receiver, selected_site):
+def render(
+    land, width, height, receivers, transmitters, selected_receiver, selected_site
+):
     cells = [
-        [land[int((y + .5) * len(land) / height)][int((x + .5) * len(land[0]) / width)]
-         .replace("-", " ") for x in range(width)]
+        [
+            land[int((y + 0.5) * len(land) / height)][
+                int((x + 0.5) * len(land[0]) / width)
+            ].replace("-", " ")
+            for x in range(width)
+        ]
         for y in range(height)
     ]
     for points, mark in ((receivers, "r"), (transmitters, "t")):
@@ -179,5 +188,7 @@ class WorldMap:
             if layer in self.pending:
                 yield f"{layer}: loading"
             elif layer in self.errors:
-                stale = layer in self.data and (layer != "Schedule" or self.season == season)
+                stale = layer in self.data and (
+                    layer != "Schedule" or self.season == season
+                )
                 yield f"{layer}: {'stale' if stale else 'unavailable'}"
