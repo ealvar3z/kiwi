@@ -1,0 +1,349 @@
+From 5a223483e8e11bc753e363b86959131f87c12342 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 28 Nov 2026 22:18:40 -0500
+Subject: [PATCH 5/5] Add live signal strength meter
+
+---
+ HOW_TO_USE.md              |  8 ++++
+ kiwi                       | 89 ++++++++++++++++++++++++++++++++++----
+ kiwiclient/kiwirecorder.py | 21 +++++++++
+ test_kiwi.py               | 71 ++++++++++++++++++++++++++++++
+ 4 files changed, 181 insertions(+), 8 deletions(-)
+
+diff --git a/HOW_TO_USE.md b/HOW_TO_USE.md
+index b995c3b..cb89915 100644
+--- a/HOW_TO_USE.md
++++ b/HOW_TO_USE.md
+@@ -111,6 +111,14 @@ Schedules include broadcasts at other times, and reception depends on
+ propagation and where the KiwiSDR is located. Your saved station presets are
+ still available with `station` or `s`.
+ 
++## Read the S-meter
++
++While the fullscreen radio is playing, the S-meter shows the selected KiwiSDR’s
++received power in dBm. A less negative number means more power in the tuned
++passband, which can include noise and interference. The bar spans −120 to
++−40 dBm. A dash means a fresh reading is unavailable. The bundled recorder
++provides readings through the same connection as the audio.
++
+ ## Read the world map
+ 
+ The fullscreen radio shows the map at 60 columns by 17 rows or larger.
+diff --git a/kiwi b/kiwi
+index 9f1e1c4..ee4b943 100755
+--- a/kiwi
++++ b/kiwi
+@@ -12,6 +12,7 @@ import math
+ import os
+ import re
+ import shutil
++import socket
+ import subprocess
+ import sys
+ import tempfile
+@@ -443,20 +444,39 @@ def commands(selected, frequency, mode):
+ 
+ 
+ class Playback:
+-    def __init__(self, record, play, *, notify=report, stderr=None):
++    def __init__(self, record, play, *, notify=report, stderr=None, meter=False):
+         self.notify = notify
+         self.children = {}
+         self.stopping = threading.Event()
+         self.finished = threading.Event()
+         self.result = 0
++        self.meter_socket = None
++        self.last_signal = None
++        writer = None
++        recorder_options = {}
+         try:
++            if (
++                meter
++                and Path(record[1]) == (ROOT / "kiwiclient/kiwirecorder.py").resolve()
++            ):
++                self.meter_socket, writer = socket.socketpair(type=socket.SOCK_DGRAM)
++                self.meter_socket.setblocking(False)
++                writer.setblocking(False)
++                recorder_options = {
++                    "pass_fds": (writer.fileno(),),
++                    "env": dict(os.environ, KIWI_RSSI_FD=str(writer.fileno())),
++                }
+             recorder = subprocess.Popen(
+                 record,
+                 stdin=subprocess.DEVNULL,
+                 stdout=subprocess.PIPE,
+                 stderr=stderr,
+                 start_new_session=True,
++                **recorder_options,
+             )
++            if writer is not None:
++                writer.close()
++                writer = None
+             self.children["kiwirecorder.py"] = recorder
+             with recorder.stdout:
+                 player = subprocess.Popen(
+@@ -469,9 +489,35 @@ class Playback:
+             self.monitor = threading.Thread(target=self.watch)
+             self.monitor.start()
+         except BaseException:
+-            self.reap()
++            try:
++                self.reap()
++            finally:
++                if writer is not None:
++                    writer.close()
++                if self.meter_socket is not None:
++                    self.meter_socket.close()
+             raise
+ 
++    def signal_level(self, now):
++        if self.meter_socket is None:
++            return None
++        while True:
++            try:
++                sample = self.meter_socket.recv(64)
++            except BlockingIOError:
++                break
++            try:
++                stamp, dbm = map(float, sample.split())
++            except ValueError:
++                continue
++            if 0 <= stamp <= now and math.isfinite(dbm):
++                self.last_signal = stamp, dbm
++        if self.last_signal is not None:
++            stamp, dbm = self.last_signal
++            if now - stamp < 2:
++                return dbm
++        return None
++
+     def reap(self):
+         for process in self.children.values():
+             if process.poll() is None:
+@@ -515,6 +561,9 @@ class Playback:
+     def stop(self):
+         self.stopping.set()
+         self.wait()
++        if self.meter_socket is not None:
++            self.meter_socket.close()
++            self.meter_socket = None
+ 
+     def wait(self):
+         self.finished.wait()
+@@ -522,13 +571,14 @@ class Playback:
+ 
+ 
+ class RadioSession:
+-    def __init__(self, notify=report, stderr=None):
++    def __init__(self, notify=report, stderr=None, *, meter=False):
+         self.selected = None
+         self.frequency = None
+         self.mode = "am"
+         self.playback = None
+         self.notify = notify
+         self.stderr = stderr
++        self.meter = meter
+ 
+     @property
+     def dial(self):
+@@ -548,7 +598,7 @@ class RadioSession:
+                     self.stderr.seek(0)
+                     self.stderr.truncate()
+                 self.playback = Playback(
+-                    *pipeline, notify=self.notify, stderr=self.stderr
++                    *pipeline, notify=self.notify, stderr=self.stderr, meter=self.meter
+                 )
+         self.selected, self.frequency, self.mode = selected, frequency, mode
+ 
+@@ -709,7 +759,27 @@ def draw_map(line, world, size, selected, broadcast, now, season):
+         line(row, map_row)
+ 
+ 
+-def radio_screen(screen, radio, start_receiver, start_tuning, messages, world=None):
++def meter_status(status, dbm, width):
++    if dbm is None:
++        return f"{status}  S-meter —"
++    filled = max(0, min(12, round((dbm + 120) * 12 / 80)))
++    bar = "#" * filled + "." * (12 - filled)
++    numeric = f"{dbm:.1f} dBm"
++    compact = f"{status}  S-meter {numeric}"
++    full = f"{compact} [{bar}]"
++    if len(full) <= width:
++        return full
++    if len(compact) <= width:
++        return compact
++    status_width = width - len(numeric) - 2
++    return (
++        f"{status[:status_width].rstrip()}  {numeric}" if status_width > 0 else numeric
++    )
++
++
++def radio_screen(
++    screen, radio, start_receiver, start_tuning, messages, world=None, *, meter=False
++):
+     screen.timeout(100)
+     broadcast = None
+     if world is not None:
+@@ -749,7 +819,8 @@ def radio_screen(screen, radio, start_receiver, start_tuning, messages, world=No
+                 radio.selected,
+                 broadcast,
+             )
+-        state = label, radio.dial, playing, message, dimensions, map_state
++        dbm = playback.signal_level(time.monotonic()) if meter and playing else None
++        state = label, radio.dial, playing, message, dimensions, map_state, dbm
+         if state != visible_state:
+             screen.erase()
+             size = map_size(*dimensions) if world is not None else None
+@@ -760,7 +831,8 @@ def radio_screen(screen, radio, start_receiver, start_tuning, messages, world=No
+             line = partial(screen_line, screen, column=left, width=panel_width)
+ 
+             line(0, label)
+-            line(1, f"{radio.dial}  {'Playing' if playing else 'Stopped'}")
++            status = f"{radio.dial}  {'Playing' if playing else 'Stopped'}"
++            line(1, meter_status(status, dbm, panel_width) if meter else status)
+             line(3, f"{'h/l ±1 kHz':16}{'j/k ±5 kHz':16}t Enter frequency")
+             line(4, f"{'r Receiver':16}{'n Nearby':16}{'s Station':12}b Broadcast")
+             line(5, f"{'x Stop':16}{'m Refresh map':16}q Quit")
+@@ -826,7 +898,7 @@ def fullscreen(selected, start_tuning):
+ 
+     messages = deque(maxlen=1)
+     with tempfile.TemporaryFile() as stderr:
+-        radio = RadioSession(messages.append, stderr)
++        radio = RadioSession(messages.append, stderr, meter=True)
+         try:
+             curses.wrapper(
+                 radio_screen,
+@@ -835,6 +907,7 @@ def fullscreen(selected, start_tuning):
+                 start_tuning,
+                 messages,
+                 WorldMap(receiver_locations, load_schedule),
++                meter=True,
+             )
+         except curses.error as error:
+             raise ValueError(f"could not initialize the terminal: {error}") from error
+diff --git a/kiwiclient/kiwirecorder.py b/kiwiclient/kiwirecorder.py
+index 4004cf3..1d16dfe 100755
+--- a/kiwiclient/kiwirecorder.py
++++ b/kiwiclient/kiwirecorder.py
+@@ -897,8 +897,12 @@ class KiwiNetcat(KiwiSDRStream):
+         self._options.stats = None
+         self._fp_stdout = os.fdopen(sys.stdout.fileno(), 'wb')
+         self._first = True
++        rssi_fd = os.environ.get('KIWI_RSSI_FD', '')
++        self._rssi_fd = int(rssi_fd) if rssi_fd.isascii() and rssi_fd.isdecimal() else None
++        self._next_rssi = None
+ 
+     def _setup_rx_params(self):
++        self._next_rssi = None
+         user = self._options.user
+ 
+         if self._camp_chan != -1 and self._kiwi_version is not None and self._kiwi_version < 1.813:
+@@ -913,7 +917,24 @@ class KiwiNetcat(KiwiSDRStream):
+             self._set_wf_comp(self._options.wf_comp)
+             self._set_wf_speed(1)   # 1 Hz update
+ 
++    def _send_rssi(self, rssi):
++        if self._rssi_fd is None:
++            return
++        now = time.monotonic()
++        if self._next_rssi is None:
++            # The first audio block can contain data left by the previous user.
++            self._next_rssi = now
++        elif now >= self._next_rssi:
++            self._next_rssi = now + 0.25
++            try:
++                os.write(self._rssi_fd, ('%.6f %.1f' % (now, rssi)).encode('ascii'))
++            except BlockingIOError:
++                pass  # The terminal may be busy with a picker.
++            except OSError:
++                self._rssi_fd = None
++
+     def _process_audio_samples(self, seq, samples, rssi, fmt):
++        self._send_rssi(rssi)
+         if self._options.progress is True:
+             fmt = "" if fmt is None or self._options.log_level != 'debug' else fmt
+             sys.stderr.write('\rBlock: %08x, RSSI: %6.1f %s ' % (seq, rssi, fmt))
+diff --git a/test_kiwi.py b/test_kiwi.py
+index 66e5c9d..123a892 100644
+--- a/test_kiwi.py
++++ b/test_kiwi.py
+@@ -332,6 +332,77 @@ class BroadcastTest(unittest.TestCase):
+                 self.assertEqual(picker.call_args_list, [call("broadcast")] * 3)
+ 
+ 
++class SignalMeterTest(unittest.TestCase):
++    def test_bar_bounds_and_compact_layout(self):
++        meter = runpy.run_path(str(KIWI))["meter_status"]
++        self.assertEqual(meter("Playing", None, 80), "Playing  S-meter —")
++        self.assertTrue(meter("Playing", -130, 80).endswith("[............]"))
++        self.assertTrue(meter("Playing", -30, 80).endswith("[############]"))
++        self.assertEqual(meter("Playing", -80, 32), "Playing  S-meter -80.0 dBm")
++        self.assertTrue(meter("9955 kHz AM Playing", -80, 25).endswith("-80.0 dBm"))
++
++    def test_telemetry_is_separate_from_audio_and_resets_with_new_playback(self):
++        playback_type = runpy.run_path(str(KIWI))["Playback"]
++        with tempfile.TemporaryDirectory() as temp:
++            audio = Path(temp) / "audio"
++            # Use the bundled path argument to activate telemetry while executing a stub.
++            recorder = [
++                sys.executable,
++                str(KIWI.parent / "kiwiclient/kiwirecorder.py"),
++            ]
++            actual_popen = subprocess.Popen
++            send_signal = True
++
++            def spawn(command, **kwargs):
++                if command == recorder and not send_signal:
++                    command = [sys.executable, "-c", "import time; time.sleep(10)"]
++                elif command == recorder:
++                    command = [
++                        sys.executable,
++                        "-c",
++                        """
++import os, time
++fd = int(os.environ['KIWI_RSSI_FD'])
++for _ in range(4096):
++    try:
++        os.write(fd, f'{time.monotonic()} -82.5'.encode())
++    except BlockingIOError:
++        break
++os.write(1, b'RIFFaudio')
++time.sleep(10)
++""",
++                    ]
++                return actual_popen(command, **kwargs)
++
++            player = [
++                sys.executable,
++                "-c",
++                "import os,sys; open(sys.argv[1], 'wb').write(os.read(0, 64))",
++                str(audio),
++            ]
++            # Keep the player alive after the read so the monitor leaves it running.
++            player[2] += "; import time; time.sleep(10)"
++            with patch("subprocess.Popen", side_effect=spawn):
++                playback = playback_type(recorder, player, meter=True)
++                try:
++                    deadline = time.monotonic() + 2
++                    while not audio.exists() or audio.read_bytes() != b"RIFFaudio":
++                        self.assertLess(time.monotonic(), deadline)
++                        time.sleep(0.01)
++                    now = time.monotonic()
++                    self.assertEqual(playback.signal_level(now), -82.5)
++                    self.assertIsNone(playback.signal_level(now + 2))
++                finally:
++                    playback.stop()
++                self.assertIsNone(playback.meter_socket)
++                send_signal = False
++                replacement = playback_type(recorder, player, meter=True)
++                try:
++                    self.assertIsNone(replacement.signal_level(time.monotonic()))
++                finally:
++                    replacement.stop()
++
++
+ class TerminalLayoutTest(unittest.TestCase):
+     def test_screen_line_clips_wide_text_and_preserves_map_whitespace(self):
+         kiwi = runpy.run_path(str(KIWI))
+-- 
+2.43.0
+

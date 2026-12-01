@@ -332,6 +332,110 @@ class BroadcastTest(unittest.TestCase):
                 self.assertEqual(picker.call_args_list, [call("broadcast")] * 3)
 
 
+class SignalMeterTest(unittest.TestCase):
+    def test_bar_bounds_and_compact_layout(self):
+        meter = runpy.run_path(str(KIWI))["meter_status"]
+        self.assertEqual(meter("Playing", None, 80), "Playing  S-meter —")
+        self.assertTrue(meter("Playing", -130, 80).endswith("[............]"))
+        self.assertTrue(meter("Playing", -30, 80).endswith("[############]"))
+        self.assertEqual(meter("Playing", -80, 32), "Playing  S-meter -80.0 dBm")
+        self.assertTrue(meter("9955 kHz AM Playing", -80, 25).endswith("-80.0 dBm"))
+
+    def test_telemetry_is_separate_from_audio_and_resets_with_new_playback(self):
+        playback_type = runpy.run_path(str(KIWI))["Playback"]
+        with tempfile.TemporaryDirectory() as temp:
+            audio = Path(temp) / "audio"
+            # Use the bundled path argument to activate telemetry while executing a stub.
+            recorder = [
+                sys.executable,
+                str(KIWI.parent / "kiwiclient/kiwirecorder.py"),
+            ]
+            actual_popen = subprocess.Popen
+            send_signal = True
+
+            def spawn(command, **kwargs):
+                if command == recorder and not send_signal:
+                    command = [sys.executable, "-c", "import time; time.sleep(10)"]
+                elif command == recorder:
+                    command = [
+                        sys.executable,
+                        "-c",
+                        """
+import os, time
+fd = int(os.environ['KIWI_RSSI_FD'])
+for _ in range(4096):
+    try:
+        os.write(fd, f'{time.monotonic()} -82.5'.encode())
+    except BlockingIOError:
+        break
+os.write(1, b'RIFFaudio')
+time.sleep(10)
+""",
+                    ]
+                return actual_popen(command, **kwargs)
+
+            player = [
+                sys.executable,
+                "-c",
+                "import os,sys; open(sys.argv[1], 'wb').write(os.read(0, 64))",
+                str(audio),
+            ]
+            # Keep the player alive after the read so the monitor leaves it running.
+            player[2] += "; import time; time.sleep(10)"
+            with patch("subprocess.Popen", side_effect=spawn):
+                playback = playback_type(recorder, player, meter=True)
+                try:
+                    deadline = time.monotonic() + 2
+                    while not audio.exists() or audio.read_bytes() != b"RIFFaudio":
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.01)
+                    now = time.monotonic()
+                    self.assertEqual(playback.signal_level(now), -82.5)
+                    self.assertIsNone(playback.signal_level(now + 2))
+                finally:
+                    playback.stop()
+                self.assertIsNone(playback.meter_socket)
+                send_signal = False
+                replacement = playback_type(recorder, player, meter=True)
+                try:
+                    self.assertIsNone(replacement.signal_level(time.monotonic()))
+                finally:
+                    replacement.stop()
+
+
+class TerminalLayoutTest(unittest.TestCase):
+    def test_screen_line_clips_wide_text_and_preserves_map_whitespace(self):
+        kiwi = runpy.run_path(str(KIWI))
+        screen = MagicMock()
+        screen.getmaxyx.return_value = (24, 12)
+        kiwi["screen_line"](screen, 0, "界界界界", column=4)
+        kiwi["screen_line"](screen, 1, "  .  ", column=4)
+        self.assertEqual(
+            screen.addstr.call_args_list, [call(0, 4, "界界界"), call(1, 4, "  .  ")]
+        )
+
+    def test_header_controls_and_map_share_alignment_after_resize(self):
+        kiwi = runpy.run_path(str(KIWI))
+        screen = MagicMock()
+        dimensions = (24, 80)
+
+        def resize():
+            nonlocal dimensions
+            dimensions = (30, 132)
+            return kiwi["curses"].KEY_RESIZE
+
+        screen.getmaxyx.side_effect = lambda: dimensions
+        keys = iter([resize, lambda: ord("q")])
+        screen.getch.side_effect = lambda: next(keys)()
+        radio = MagicMock(selected=None, playback=None, dial="untuned")
+        world = MagicMock(data={}, sites={}, land=["...."], pending={}, errors={})
+        kiwi["radio_screen"](screen, radio, None, (None, "am"), deque(), world)
+        rows = [command.args for command in screen.addstr.call_args_list]
+        self.assertEqual([column for row, column, _ in rows if row == 0], [7, 21])
+        self.assertEqual([column for row, column, _ in rows if row == 4], [7, 21])
+        self.assertEqual([column for row, column, _ in rows if row == 8], [7, 21])
+
+
 class WorldMapTest(unittest.TestCase):
     def test_projection_sizes_and_collisions(self):
         self.assertIsNone(map_size(16, 80))

@@ -111,6 +111,14 @@ Schedules include broadcasts at other times, and reception depends on
 propagation and where the KiwiSDR is located. Your saved station presets are
 still available with `station` or `s`.
 
+## Read the S-meter
+
+While the fullscreen radio is playing, the S-meter shows the selected KiwiSDR’s
+received power in dBm. A less negative number means more power in the tuned
+passband, which can include noise and interference. The bar spans −120 to
+−40 dBm. A dash means a fresh reading is unavailable. The bundled recorder
+provides readings through the same connection as the audio.
+
 ## Read the world map
 
 The fullscreen radio shows the map at 60 columns by 17 rows or larger.

@@ -897,8 +897,12 @@ class KiwiNetcat(KiwiSDRStream):
         self._options.stats = None
         self._fp_stdout = os.fdopen(sys.stdout.fileno(), 'wb')
         self._first = True
+        rssi_fd = os.environ.get('KIWI_RSSI_FD', '')
+        self._rssi_fd = int(rssi_fd) if rssi_fd.isascii() and rssi_fd.isdecimal() else None
+        self._next_rssi = None
 
     def _setup_rx_params(self):
+        self._next_rssi = None
         user = self._options.user
 
         if self._camp_chan != -1 and self._kiwi_version is not None and self._kiwi_version < 1.813:
@@ -913,7 +917,24 @@ class KiwiNetcat(KiwiSDRStream):
             self._set_wf_comp(self._options.wf_comp)
             self._set_wf_speed(1)   # 1 Hz update
 
+    def _send_rssi(self, rssi):
+        if self._rssi_fd is None:
+            return
+        now = time.monotonic()
+        if self._next_rssi is None:
+            # The first audio block can contain data left by the previous user.
+            self._next_rssi = now
+        elif now >= self._next_rssi:
+            self._next_rssi = now + 0.25
+            try:
+                os.write(self._rssi_fd, ('%.6f %.1f' % (now, rssi)).encode('ascii'))
+            except BlockingIOError:
+                pass  # The terminal may be busy with a picker.
+            except OSError:
+                self._rssi_fd = None
+
     def _process_audio_samples(self, seq, samples, rssi, fmt):
+        self._send_rssi(rssi)
         if self._options.progress is True:
             fmt = "" if fmt is None or self._options.log_level != 'debug' else fmt
             sys.stderr.write('\rBlock: %08x, RSSI: %6.1f %s ' % (seq, rssi, fmt))

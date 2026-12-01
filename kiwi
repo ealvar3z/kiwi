@@ -12,6 +12,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,7 @@ import unicodedata
 from collections import deque
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -442,20 +444,39 @@ def commands(selected, frequency, mode):
 
 
 class Playback:
-    def __init__(self, record, play, *, notify=report, stderr=None):
+    def __init__(self, record, play, *, notify=report, stderr=None, meter=False):
         self.notify = notify
         self.children = {}
         self.stopping = threading.Event()
         self.finished = threading.Event()
         self.result = 0
+        self.meter_socket = None
+        self.last_signal = None
+        writer = None
+        recorder_options = {}
         try:
+            if (
+                meter
+                and Path(record[1]) == (ROOT / "kiwiclient/kiwirecorder.py").resolve()
+            ):
+                self.meter_socket, writer = socket.socketpair(type=socket.SOCK_DGRAM)
+                self.meter_socket.setblocking(False)
+                writer.setblocking(False)
+                recorder_options = {
+                    "pass_fds": (writer.fileno(),),
+                    "env": dict(os.environ, KIWI_RSSI_FD=str(writer.fileno())),
+                }
             recorder = subprocess.Popen(
                 record,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=stderr,
                 start_new_session=True,
+                **recorder_options,
             )
+            if writer is not None:
+                writer.close()
+                writer = None
             self.children["kiwirecorder.py"] = recorder
             with recorder.stdout:
                 player = subprocess.Popen(
@@ -468,8 +489,34 @@ class Playback:
             self.monitor = threading.Thread(target=self.watch)
             self.monitor.start()
         except BaseException:
-            self.reap()
+            try:
+                self.reap()
+            finally:
+                if writer is not None:
+                    writer.close()
+                if self.meter_socket is not None:
+                    self.meter_socket.close()
             raise
+
+    def signal_level(self, now):
+        if self.meter_socket is None:
+            return None
+        while True:
+            try:
+                sample = self.meter_socket.recv(64)
+            except BlockingIOError:
+                break
+            try:
+                stamp, dbm = map(float, sample.split())
+            except ValueError:
+                continue
+            if 0 <= stamp <= now and math.isfinite(dbm):
+                self.last_signal = stamp, dbm
+        if self.last_signal is not None:
+            stamp, dbm = self.last_signal
+            if now - stamp < 2:
+                return dbm
+        return None
 
     def reap(self):
         for process in self.children.values():
@@ -514,6 +561,9 @@ class Playback:
     def stop(self):
         self.stopping.set()
         self.wait()
+        if self.meter_socket is not None:
+            self.meter_socket.close()
+            self.meter_socket = None
 
     def wait(self):
         self.finished.wait()
@@ -521,13 +571,14 @@ class Playback:
 
 
 class RadioSession:
-    def __init__(self, notify=report, stderr=None):
+    def __init__(self, notify=report, stderr=None, *, meter=False):
         self.selected = None
         self.frequency = None
         self.mode = "am"
         self.playback = None
         self.notify = notify
         self.stderr = stderr
+        self.meter = meter
 
     @property
     def dial(self):
@@ -547,7 +598,7 @@ class RadioSession:
                     self.stderr.seek(0)
                     self.stderr.truncate()
                 self.playback = Playback(
-                    *pipeline, notify=self.notify, stderr=self.stderr
+                    *pipeline, notify=self.notify, stderr=self.stderr, meter=self.meter
                 )
         self.selected, self.frequency, self.mode = selected, frequency, mode
 
@@ -615,11 +666,35 @@ def interactive():
 TUNING_KEYS = {ord("h"): -1, ord("l"): 1, ord("j"): -5, ord("k"): 5}
 
 
-def screen_line(screen, row, text):
-    height, width = screen.getmaxyx()
-    if row < height and width > 1:
-        # Keep the final column clear so curses never writes to the bottom-right cell.
-        screen.addnstr(row, 0, text, width - 1)
+def fit_terminal_line(text, columns):
+    """Clip text to terminal cells and keep control characters off the screen."""
+    result = []
+    for char in text:
+        category = unicodedata.category(char)
+        if category in {"Cc", "Cs", "Zl", "Zp"}:
+            char = " "
+        elif category == "Cf":
+            continue
+        width = (
+            0
+            if category in {"Mn", "Me"}
+            else (2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1)
+        )
+        if width > columns:
+            break
+        if width or result:
+            result.append(char)
+        columns -= width
+    return "".join(result)
+
+
+def screen_line(screen, row, text, *, column=0, width=None):
+    height, columns = screen.getmaxyx()
+    available = columns - column - 1
+    if row < height and available > 0:
+        if width is not None:
+            available = min(available, width)
+        screen.addstr(row, column, fit_terminal_line(text, available))
 
 
 def screen_picker(screen, kind):
@@ -651,10 +726,9 @@ def screen_tuning(screen, mode):
     return None
 
 
-def draw_map(screen, world, dimensions, selected, broadcast, now, season):
-    size = map_size(*dimensions)
+def draw_map(line, world, size, selected, broadcast, now, season):
     if size is None:
-        screen_line(screen, 7, "Resize to 60 columns × 17 rows for the world map")
+        line(7, "Resize to 60 columns × 17 rows for the world map")
         return
     locations = world.data.get("Receivers", {})
     receiver_point = (
@@ -668,10 +742,10 @@ def draw_map(screen, world, dimensions, selected, broadcast, now, season):
         status.append("T location unknown")
     if broadcast:
         status.insert(0, f"T {broadcast.name}")
-    legend = "r Kiwi  t Scheduled on air  + Both  R/T Selected  * Both selected"
-    screen_line(screen, 2, "  ".join([now.strftime("%H:%M UTC"), *status]))
-    screen_line(screen, 7, legend)
-    for row, line in enumerate(
+    legend = "r Kiwi  t Scheduled on air  + Both  R/T/* Selected"
+    line(2, "  ".join([now.strftime("%H:%M UTC"), *status]))
+    line(7, legend)
+    for row, map_row in enumerate(
         render(
             world.land,
             *size,
@@ -682,10 +756,30 @@ def draw_map(screen, world, dimensions, selected, broadcast, now, season):
         ),
         8,
     ):
-        screen_line(screen, row, line)
+        line(row, map_row)
 
 
-def radio_screen(screen, radio, start_receiver, start_tuning, messages, world=None):
+def meter_status(status, dbm, width):
+    if dbm is None:
+        return f"{status}  S-meter —"
+    filled = max(0, min(12, round((dbm + 120) * 12 / 80)))
+    bar = "#" * filled + "." * (12 - filled)
+    numeric = f"{dbm:.1f} dBm"
+    compact = f"{status}  S-meter {numeric}"
+    full = f"{compact} [{bar}]"
+    if len(full) <= width:
+        return full
+    if len(compact) <= width:
+        return compact
+    status_width = width - len(numeric) - 2
+    return (
+        f"{status[:status_width].rstrip()}  {numeric}" if status_width > 0 else numeric
+    )
+
+
+def radio_screen(
+    screen, radio, start_receiver, start_tuning, messages, world=None, *, meter=False
+):
     screen.timeout(100)
     broadcast = None
     if world is not None:
@@ -725,21 +819,26 @@ def radio_screen(screen, radio, start_receiver, start_tuning, messages, world=No
                 radio.selected,
                 broadcast,
             )
-        state = label, radio.dial, playing, message, dimensions, map_state
+        dbm = playback.signal_level(time.monotonic()) if meter and playing else None
+        state = label, radio.dial, playing, message, dimensions, map_state, dbm
         if state != visible_state:
             screen.erase()
-            screen_line(screen, 0, label)
-            screen_line(
-                screen, 1, f"{radio.dial}  {'Playing' if playing else 'Stopped'}"
-            )
-            screen_line(screen, 3, "h/l ±1 kHz   j/k ±5 kHz   t Enter frequency")
-            screen_line(screen, 4, "r Receiver   n Nearby   s Station   b Broadcast")
-            screen_line(screen, 5, "x Stop   m Refresh map   q Quit")
-            screen_line(screen, 6, message)
+            size = map_size(*dimensions) if world is not None else None
+            available = dimensions[1] - 1
+            panel_width = min(available, max(60, size[0] if size else 0))
+            left = (available - panel_width) // 2
+
+            line = partial(screen_line, screen, column=left, width=panel_width)
+
+            line(0, label)
+            status = f"{radio.dial}  {'Playing' if playing else 'Stopped'}"
+            line(1, meter_status(status, dbm, panel_width) if meter else status)
+            line(3, f"{'h/l ±1 kHz':16}{'j/k ±5 kHz':16}t Enter frequency")
+            line(4, f"{'r Receiver':16}{'n Nearby':16}{'s Station':12}b Broadcast")
+            line(5, f"{'x Stop':16}{'m Refresh map':16}q Quit")
+            line(6, message)
             if world is not None:
-                draw_map(
-                    screen, world, dimensions, radio.selected, broadcast, now, season
-                )
+                draw_map(line, world, size, radio.selected, broadcast, now, season)
             screen.refresh()
             visible_state = state
 
@@ -799,7 +898,7 @@ def fullscreen(selected, start_tuning):
 
     messages = deque(maxlen=1)
     with tempfile.TemporaryFile() as stderr:
-        radio = RadioSession(messages.append, stderr)
+        radio = RadioSession(messages.append, stderr, meter=True)
         try:
             curses.wrapper(
                 radio_screen,
@@ -808,6 +907,7 @@ def fullscreen(selected, start_tuning):
                 start_tuning,
                 messages,
                 WorldMap(receiver_locations, load_schedule),
+                meter=True,
             )
         except curses.error as error:
             raise ValueError(f"could not initialize the terminal: {error}") from error
